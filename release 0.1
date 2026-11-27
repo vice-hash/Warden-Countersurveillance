@@ -1,0 +1,1881 @@
+#!/usr/bin/env python3
+# WARDEN ALPHA RELEASE 0.1 — counter-surveillance desktop app
+# sudo -E python3 warden.py     (monitor + raw BT)
+# python3 warden.py             (managed scan, unprivileged)
+# python3 warden.py --demo
+import json, math, os, queue, random, re, shutil, socket, struct, subprocess
+import sys, threading, time, traceback, zlib
+from collections import defaultdict, deque
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from pathlib import Path
+import tkinter as tk
+from tkinter import ttk, filedialog, messagebox
+
+APP, VERSION = "WARDEN", "2.7.0"
+STATE = Path.home() / ".warden"; STATE.mkdir(exist_ok=True)
+CONF = STATE / "config.json"
+ERRLOG = STATE / "errors.log"
+
+HIGH, UNK, MED, LOW = "HIGH", "UNK", "MED", "LOW"
+TIER_ORDER = {HIGH: 0, UNK: 1, MED: 2, LOW: 3}
+TIER_MARK = {HIGH: "!!", UNK: "??", MED: " !", LOW: "  "}
+
+COL = dict(bg="#000000", panel="#060606", panel2="#0e0e0e", line="#1d1d1d",
+           g="#63e6a0", g2="#1e6b45", dim="#4c4c4c", red="#ff4455",
+           orange="#ff9a3c", yellow="#f5cd5a", green="#38d47a",
+           cyan="#48cfe0", txt="#c9c9c9", white="#f2f2f2", bt="#4da3ff")
+TIER_COL = {HIGH: COL["red"], UNK: COL["orange"], MED: COL["yellow"], LOW: COL["green"]}
+FONT = ("DejaVu Sans Mono", 9)
+FONT_B = ("DejaVu Sans Mono", 9, "bold")
+FONT_H = ("DejaVu Sans Mono", 10, "bold")
+FONT_T = ("DejaVu Sans", 15, "bold")
+FONT_XS = ("DejaVu Sans", 7)
+MODE_LABEL = {"bt": "BT", "wifi": "WIFI", "eth": "ETH", "all": "ALL"}
+WANT = {"bt": ("bt",), "wifi": ("wifi",), "eth": ("eth",), "all": ("eth", "wifi", "bt")}
+PAGES = {"1": "sweep", "2": "topo", "3": "ents", "4": "trace", "5": "asks", "6": "log", "7": "cfg"}
+NAV = (("sweep","01  SWEEP","1"), ("topo","02  TOPOLOGY","2"), ("ents","03  ENTITIES","3"),
+       ("trace","04  TRACE","4"), ("asks","05  ASK LOG","5"), ("log","06  LOG","6"),
+       ("cfg","07  SETTINGS","7"))
+SPIN_DPS = 55.0   # sweep degrees per second
+
+CH_24 = list(range(1, 15))
+CH_5 = [36,40,44,48,52,56,60,64,100,104,108,112,116,120,124,128,132,136,140,149,153,157,161,165]
+CH_ALL = CH_24 + CH_5
+
+BT_MAJOR = {1:"BT-COMPUTER",2:"BT-PHONE",3:"BT-LAN",4:"BT-AUDIO",5:"BT-PERIPH",
+            6:"BT-IMAGING",7:"BT-WEARABLE",8:"BT-TOY",9:"BT-HEALTH"}
+BT_MINOR = {(4,4):"CAR-KIT",(4,1):"HEADSET",(4,6):"HEADPHONES",(4,7):"SPEAKER",
+            (4,8):"CAR-AUDIO",(2,4):"SMARTPHONE",(5,1):"KEYBOARD",(5,2):"MOUSE"}
+
+OUI = {
+ "00:1a:3f":(HIGH,"POLICE"),"b4:0f:3b":(HIGH,"MOTOROLA"),"00:a0:96":(HIGH,"MOTOROLA-SOL"),
+ "00:1d:96":(HIGH,"MOTOROLA"),"c0:56:e3":(HIGH,"HARRIS/L3"),"00:1f:54":(HIGH,"L3HARRIS"),
+ "00:14:3e":(HIGH,"AXON"),"b0:02:7f":(HIGH,"AXON-BODYCAM"),"00:25:df":(HIGH,"AXON-DOCK"),
+ "e4:aa:5d":(HIGH,"FLOCK-SAFETY"),"b8:35:32":(HIGH,"FLOCK-SAFETY"),"d4:11:d6":(HIGH,"FLOCK-SAFETY"),
+ "ac:cc:8e":(HIGH,"AXIS-CAM"),"00:40:8c":(HIGH,"AXIS-CAM"),"b8:a4:4f":(HIGH,"AXIS-CAM"),
+ "00:80:f0":(HIGH,"PANASONIC-CAM"),"c0:56:27":(HIGH,"HIKVISION"),"bc:ad:28":(HIGH,"HIKVISION"),
+ "e0:50:8b":(HIGH,"DAHUA"),"3c:ef:8c":(HIGH,"DAHUA"),"00:0e:8f":(HIGH,"SERCOMM-CAM"),
+ "00:12:41":(HIGH,"SIERRA-WRLS"),"00:a0:57":(HIGH,"SIERRA-WRLS"),"68:c9:0b":(HIGH,"SIERRA-WRLS"),
+ "90:3a:e6":(HIGH,"TELIT"),"00:0d:8c":(HIGH,"QUECTEL"),"2c:7a:f4":(HIGH,"CRADLEPOINT"),
+ "00:30:44":(HIGH,"CRADLEPOINT"),"00:1e:10":(HIGH,"PEPLINK"),"00:0e:5c":(HIGH,"CALAMP"),
+ "00:23:3d":(HIGH,"GETAC-PD"),"00:07:3a":(MED,"ITRON-METER"),"00:1b:c5":(MED,"SENSUS-METER"),
+ "00:1e:c2":(HIGH,"APPLE"),"3c:2e:f9":(HIGH,"APPLE"),"f0:18:98":(HIGH,"APPLE"),
+ "7c:d1:c3":(HIGH,"APPLE"),"00:1f:3a":(HIGH,"APPLE"),"f4:f1:5a":(HIGH,"APPLE"),
+ "00:26:bb":(HIGH,"APPLE"),"00:03:93":(HIGH,"APPLE"),"00:17:f2":(HIGH,"APPLE"),
+ "3c:5a:b4":(HIGH,"GOOGLE"),"f4:f5:d8":(HIGH,"GOOGLE"),"00:1a:11":(HIGH,"GOOGLE"),
+ "00:13:ef":(MED,"NEST-CAM"),"64:16:66":(MED,"NEST-CAM"),"00:62:6e":(MED,"RING-CAM"),
+ "54:e0:19":(MED,"RING-CAM"),"b0:c5:54":(MED,"WYZE-CAM"),"d0:3f:27":(MED,"WYZE-CAM"),
+ "00:24:e4":(MED,"ARLO-CAM"),"ec:fa:5c":(MED,"REOLINK-CAM"),"8c:85:80":(MED,"EUFY-CAM"),
+ "00:1f:7b":(MED,"DASHCAM"),"00:0d:28":(MED,"GARMIN-DASH"),"00:1b:dc":(MED,"BLACKVUE"),
+ "ec:df:3a":(MED,"NEXTBASE"),"c8:3f:26":(MED,"TESLA-CAR"),"4c:fc:aa":(MED,"TESLA-CAR"),
+ "00:1e:ca":(MED,"FORD-SYNC"),"3c:2f:3d":(MED,"GM-ONSTAR"),"00:0b:0e":(MED,"TRAFFIC-SENSOR"),
+ "00:1d:7e":(MED,"CISCO/AP"),"00:0f:66":(MED,"CISCO/AP"),"00:24:36":(MED,"NETGEAR"),
+ "20:4e:7f":(MED,"NETGEAR"),"a0:40:a0":(MED,"NETGEAR"),"f0:9f:c2":(MED,"UBIQUITI"),
+ "24:5a:4c":(MED,"UBIQUITI"),"00:14:d1":(MED,"TRENDNET"),"50:c7:bf":(LOW,"TP-LINK"),
+ "a4:2b:b0":(LOW,"TP-LINK"),"00:1f:90":(LOW,"ACTIONTEC"),"00:18:39":(LOW,"LINKSYS"),
+ "c0:c1:c0":(LOW,"LINKSYS"),"b8:27:eb":(UNK,"RASPBERRY-PI"),"dc:a6:32":(UNK,"RASPBERRY-PI"),
+ "e4:5f:01":(UNK,"RASPBERRY-PI"),"dc:2c:26":(UNK,"KEYSMART"),"00:0e:58":(UNK,"SONOS"),
+}
+PATTERNS = [
+ (r"(?i)\bflock[-_ ]?\w*",HIGH,"FLOCK-ALPR",90),(r"(?i)\b(?:alpr|lpr)\b",HIGH,"ALPR",80),
+ (r"(?i)^(?:pd|pso|so)[-_]",HIGH,"POLICE-MDT",85),
+ (r"(?i)\b(?:police|sheriff|trooper|constable|marshal)\b",HIGH,"POLICE",85),
+ (r"(?i)\b(?:fbi|atf|dea|hsi|cbp|ice|usms|dhs|fema)\b",HIGH,"FEDERAL",88),
+ (r"(?i)^(?:mdt|mdc|mct)[-_]?\d*",HIGH,"MDT-TERMINAL",78),
+ (r"(?i)\b(?:fire|ems|medic|rescue|ambulance)\b",HIGH,"FIRE-EMS",60),
+ (r"(?i)^(?:apx|mot|moto|harris)[-_]",HIGH,"RADIO-FLEET",70),
+ (r"(?i)\b(?:cell|imsi|stingray|drt|triggerfish)\b",HIGH,"FAKE-CELL",88),
+ (r"(?i)^cell[ _]?\d{3,6}",HIGH,"CELL-SUSPECT",82),
+ (r"(?i)\b(?:tmo|t-mobile|att|verizon|vzw|vodafone|orange|o2)[-_ ]?(?:cell|wifi|ap)",HIGH,"CARRIER-AP",55),
+ (r"(?i)\b(?:camera|ipcam|cam[-_]?\d)\b",HIGH,"FIXED-CAMERA",65),
+ (r"(?i)\b(?:axis|hikvision|dahua|bosch|avigilon|hanwha|vivotek)\b",HIGH,"CAMERA-VENDOR",70),
+ (r"(?i)^(?:airtag|tile|smarttag|chipolo|find ?my)",HIGH,"TRACKER",80),
+ (r"(?i)\b(?:dashcam|dash[-_]cam|blackvue|vantrue|vifo|nextbase|70mai)\b",MED,"DASHCAM",60),
+ (r"(?i)\b(?:tesla|sync|onstar|mychevy|bmw|carplay)\b",MED,"VEHICLE-HOTSPOT",55),
+ (r"(?i)^(?:ring|wyze|nest|arlo|reolink|eufy|blink)[-_ ]",MED,"CONSUMER-CAM",45),
+ (r"(?i)\b(?:archer|nighthawk|fritz|openwrt|unifi|edgerouter|deco|orbi|amplifi|velop)\b",MED,"ROUTER",58),
+ (r"(?i)\b(?:router|gateway|modem|ont|home hub|smart hub)\b",MED,"GATEWAY",50),
+ (r"(?i)\b(?:printer|laserjet|officejet|deskjet|scanner)\b",LOW,"PRINTER",25),
+ (r"(?i)^(?:home|house|residence)[-_ ]?\d*$",LOW,"RESIDENTIAL",40),
+ (r"(?i)\b(?:netgear|linksys|tplink|tp-link|asus|dlink|xfinity|spectrum)\b",LOW,"RESIDENTIAL-AP",35),
+ (r"(?i)\b(?:xerox|hp[-_]print|brother|canon[-_]print)\b",LOW,"OFFICE-PRINTER",20),
+ (r"(?i)^(?:DIRECT|dlink-)[-_]?\w*",UNK,"PEER-LINK",25),
+]
+CONSENT = {"open-ap":"OPEN AP - ASK","wpa2":"WPA2 - ASK ONCE, CACHE 10M",
+           "captive":"CAPTIVE PORTAL - SKIP","client":"ASK (SA-SPOOF)",
+           "ble":"PASSIVE","wired":"WIRED - QUERY ROUTER","managed":"MANAGED SCAN"}
+ASK_STATE = {"ASKING":COL["cyan"], "REPLY":COL["green"], "NO REPLY":COL["orange"]}
+
+def now(): return time.time()
+def clamp(v,a,b): return max(a,min(b,v))
+def mac_rand(m):
+    try: return bool(int(m.split(":")[0],16) & 0x02)
+    except Exception: return False
+def vendor(m): return OUI.get(m[:8].lower(), (None,"unknown"))
+def ema(p,n,k=0.35): return n if p is None else p + k*(n-p)
+def dist_of(r): return clamp(10**((-45.0-r)/24.0), 0.3, 500.0)
+def unc_of(r): return clamp(0.30+max(0.0,-58.0-r)*0.018, 0.30, 0.95)
+def sig_bars(r,w=6,lo=-100,hi=-30):
+    k=int(clamp((r-lo)/(hi-lo),0,1)*w); return "|"*k+"."*(w-k)
+def human_d(d): return f"{d:.0f} m" if d>=10 else f"{d:.1f} m"
+def ip_mac(ip):
+    h=zlib.crc32(ip.encode())
+    return "02:%02x:%02x:%02x:%02x:%02x" % ((h>>24)&255,(h>>16)&255,(h>>8)&255,h&255,(h^0x5a)&255)
+def logerr(where):
+    try:
+        with open(ERRLOG,"a") as fh:
+            fh.write(f"\n--- {time.strftime('%F %T')} {where}\n{traceback.format_exc()}")
+    except Exception: pass
+def dev_index(name):
+    m=re.search(r"(\d+)\s*$", name or "")
+    return int(m.group(1)) if m else 0
+def freq_ch(f):
+    if f==2484: return 14
+    return (f-2407)//5 if f<2500 else (f-5000)//5
+def edge_col(e):
+    if e.src in ("ble","bt"): return COL["bt"]
+    if e.src=="eth": return "#8f8f8f"
+    return "#ffffff"
+
+@dataclass
+class Entity:
+    mac: str; src: str = "wifi"; ssid: str = ""; ch: int = 0
+    first: float = field(default_factory=now); last: float = field(default_factory=now)
+    hits: int = 0; rssi: float = -90.0
+    samples: deque = field(default_factory=lambda: deque(maxlen=40))
+    bearing: float = 0.0; depth: int = 1; parent: str = ""; consent: str = "wpa2"
+    tier: str = UNK; labels: list = field(default_factory=list); conf: float = 0.0
+    muted: bool = False; tracked: bool = False; closing: bool = False
+    ble: dict = field(default_factory=dict); ip: str = ""; model: str = ""
+    asks: int = 0; replied: int = 0
+    def __post_init__(self):
+        try: self.bearing = int(self.mac.replace(":",""),16) % 360
+        except Exception: self.bearing = 0.0
+    @property
+    def name(self):
+        if self.ssid: return self.ssid[:34]
+        if self.model: return self.model[:34]
+        if self.ip: return f"host {self.ip}"
+        if mac_rand(self.mac): return "[randomized]"
+        v,lab = vendor(self.mac)
+        return f"[hidden] {lab.lower()}" if v else "[hidden]"
+    @property
+    def dist(self): return dist_of(self.rssi)
+    @property
+    def dist_txt(self): return "wired" if self.src=="eth" else human_d(self.dist)
+    def trend(self):
+        if len(self.samples) < 4: return 0.0
+        s=list(self.samples); h=len(s)//2
+        return sum(r for _,r in s[h:])/(len(s)-h) - sum(r for _,r in s[:h])/h
+
+class Store:
+    def __init__(self):
+        self.ents={}; self.lock=threading.RLock()
+        self.events=deque(maxlen=500); self.asks=deque(maxlen=400); self.nasks=0
+        self.new=0; self.dupes=0; self.hops=0
+    def log(self,tier,msg): self.events.appendleft((now(),tier,msg))
+    def ask(self,mac,state,text):
+        try: self.asks.appendleft((now(),mac,state,text))
+        except Exception: pass
+    def upsert(self,mac,rssi,**kw):
+        if not mac or mac=="ff:ff:ff:ff:ff:ff": return None
+        with self.lock:
+            e=self.ents.get(mac)
+            if e is None:
+                e=Entity(mac=mac,**kw); self.ents[mac]=e; self.new+=1
+            else:
+                self.dupes+=1
+                for k in ("ssid","ch","ip","model"):
+                    if kw.get(k) and not getattr(e,k): setattr(e,k,kw[k])
+                if kw.get("ble"): e.ble.update(kw["ble"])
+            e.hits+=1; e.last=now()
+            e.rssi=ema(e.rssi if e.hits>1 else None,rssi)
+            e.samples.append((e.last,rssi))
+            e.closing = e.trend()>3.0 and e.hits>4
+            if e.closing: e.bearing=(e.bearing+7)%360
+            return e
+    def live(self):
+        with self.lock: return [e for e in self.ents.values() if not e.muted and now()-e.last<120]
+    def counts(self):
+        c={HIGH:0,UNK:0,MED:0,LOW:0}
+        with self.lock:
+            for e in self.ents.values():
+                if not e.muted: c[e.tier]+=1
+        return c
+
+class Classifier:
+    def __init__(self,cfg): self.cfg=cfg
+    def run(self,e):
+        s,tags=0,[]
+        v,lab=vendor(e.mac)
+        if v:
+            s += 45 if v==HIGH else 25 if v==MED else 10; tags.append(lab)
+        hay=f"{e.ssid} {e.model}"
+        for pat,tier,lab2,w in PATTERNS:
+            if hay.strip() and re.search(pat,hay):
+                s+=w; tags.append(lab2)
+                if tier==HIGH: s+=15
+                break
+        fc=0
+        if not e.ssid and e.src!="eth": fc+=22
+        if e.ssid and re.match(r"(?i)^cell[ _]?\d+",e.ssid): fc+=55
+        if e.ble.get("imsi"): fc+=40
+        if not e.ssid and 0<e.ch<=13 and e.rssi>-60: fc+=18
+        if fc>=45:
+            tags.append(f"IMSI-CATCHER?{fc/100:.2f}"); s=max(s,70+fc//6)
+        if e.ble.get("findmy"): s+=55; tags.append("APPLE-FINDMY")
+        if e.ble.get("tile"): s+=50; tags.append("TILE")
+        if e.ble.get("router"): s+=30; tags.append("GATEWAY")
+        if e.ble.get("classic"):
+            cls=e.ble.get("cls","")
+            if len(cls)>=5:
+                maj=int(cls[:2],16)>>2; mn=(maj,int(cls[3:5],16))
+                if BT_MAJOR.get(maj): tags.append(BT_MAJOR[maj])
+                if BT_MINOR.get(mn): tags.append(BT_MINOR[mn]); s+=20
+            s+=6
+        if e.src=="eth": s+=8; tags.append("WIRED")
+        if e.hits>=3: s+=6; tags.append(f"SEEN-{e.hits}X")
+        if e.closing: s+=14; tags.append("CLOSING")
+        if e.hits>=5 and e.closing: s+=20; tags.append("FOLLOWING?")
+        if e.depth>=2: s+=4; tags.append(f"HOP-{e.depth}")
+        if e.src in ("ble","bt"): s+=3
+        hard={"FLOCK-ALPR","POLICE","POLICE-MDT","FEDERAL","IMSI-CATCHER?","CAMERA-VENDOR",
+              "FIXED-CAMERA","APPLE-FINDMY","TILE","FAKE-CELL","CELL-SUSPECT","CAR-KIT"}
+        if s>=62 or any(t in tags for t in hard): t=HIGH
+        elif s>=34: t=MED
+        elif s>=14: t=UNK
+        else: t=LOW
+        if self.cfg.get("fire_high") and "FIRE-EMS" in tags: t=HIGH
+        if "GATEWAY" in tags and TIER_ORDER[t] > TIER_ORDER[MED]: t=MED
+        e.tier,e.conf=t,clamp(s/100,0,1); e.labels=tags[:6]
+        if e.src=="eth": e.consent="wired"
+        elif e.src in ("ble","bt"): e.consent="ble"
+        elif e.consent=="managed": pass
+        elif e.ssid and re.search(r"(?i)(portal|login|guest|signin)",e.ssid): e.consent="captive"
+        elif e.ble.get("open"): e.consent="open-ap"
+        elif not e.ssid: e.consent="wpa2"
+        else: e.consent="client"
+
+class CapError(Exception): pass
+
+def _run(cmd,timeout=6):
+    try: return subprocess.run(cmd,capture_output=True,text=True,timeout=timeout).stdout
+    except Exception: return ""
+
+def list_wifi():
+    res=[]; cur=None
+    for line in _run(["iw","dev"],4).splitlines():
+        m=re.match(r"\s*Interface (\S+)",line)
+        if m: cur=m.group(1); continue
+        if cur and "type " in line:
+            res.append((cur,line.split("type ")[1].strip().split()[0])); cur=None
+    return res
+
+def list_eth():
+    out=[]
+    try:
+        for p in sorted(Path("/sys/class/net").iterdir()):
+            n=p.name
+            if n=="lo" or n.startswith(("docker","veth","br-","tun","wg","virbr","tap")): continue
+            try:
+                if (p/"type").read_text().strip()!="1": continue
+                if (p/"wireless").exists(): continue
+                if (p/"carrier").read_text().strip()!="1": continue
+            except Exception: continue
+            out.append(n)
+    except Exception: pass
+    return out
+
+def list_bt():
+    out=[]
+    try:
+        for p in sorted(Path("/sys/class/bluetooth").glob("hci*")):
+            try: out.append((p.name,(p/"address").read_text().strip()))
+            except Exception: out.append((p.name,""))
+    except Exception: pass
+    return out
+
+def bt_blocked():
+    return "blocked: yes" in _run(["rfkill","list","bluetooth"],3)
+
+def create_monitor(src):
+    name="warden0"
+    have=dict(list_wifi())
+    if name in have:
+        _run(["ip","link","set",name,"up"],5); return name
+    for c in (["iw","dev",src,"interface","add",name,"type","monitor"],
+              ["ip","link","set",name,"up"]):
+        try: subprocess.run(c,check=True,capture_output=True,timeout=8)
+        except Exception: raise CapError(f"{' '.join(c)} failed (root / monitor support)")
+    if name not in dict(list_wifi()): raise CapError("monitor interface did not appear")
+    return name
+
+def validate_iface(name):
+    if not name: raise CapError("no interface selected")
+    try: socket.if_nametoindex(name)
+    except OSError: raise CapError(f"'{name}' does not exist")
+
+def gateway_of(iface):
+    for line in _run(["ip","-4","route","show","default"]).splitlines():
+        m=re.match(r"default via (\d+\.\d+\.\d+\.\d+)(?: dev (\S+))?",line)
+        if m and (not m.group(2) or m.group(2)==iface): return m.group(1)
+    return ""
+
+def subnet_of(iface):
+    m=re.search(r"inet (\d+\.\d+\.\d+\.\d+)/(\d+)",_run(["ip","-4","addr","show","dev",iface]))
+    if not m: return "",0
+    return m.group(1),clamp(int(m.group(2)),24,30)
+
+def neigh_mac(ip,iface):
+    for line in _run(["ip","neigh","show",ip,"dev",iface]).splitlines():
+        m=re.search(r"lladdr ([0-9a-f:]{17})",line)
+        if m: return m.group(1)
+    return ""
+
+class Injector:
+    def __init__(self,iface): self.iface=iface; self.sock=None
+    def open(self):
+        try:
+            self.sock=socket.socket(socket.AF_PACKET,socket.SOCK_RAW,0)
+            self.sock.bind((self.iface,0)); return True
+        except Exception: self.sock=None; return False
+    def probe_as(self,mac,ssid=b""):
+        if not self.sock: return False
+        try: sa=bytes(int(x,16) for x in mac.split(":"))
+        except Exception: return False
+        rt=bytes([0,0,8,0,0,0,0,0])
+        hdr=b"\x40\x00\x00\x00"+b"\xff"*6+sa+b"\xff"*6+b"\x00\x00"
+        body=bytes([0,len(ssid)])+ssid+bytes([1,4,0x82,0x84,0x8b,0x96,3,1,6])
+        try: self.sock.send(rt+hdr+body); return True
+        except Exception: return False
+    def close(self):
+        if self.sock:
+            try: self.sock.close()
+            except Exception: pass
+            self.sock=None
+
+class EthProbe:
+    def __init__(self,iface,store,cfg,cls,emit):
+        self.iface,self.store,self.cfg,self.cls,self.emit=iface,store,cfg,cls,emit
+        self.gw=""; self.gw_mac=""; self.hosts=set(); self.fp=False
+    def run(self,stop):
+        try:
+            validate_iface(self.iface)
+            self.gw=gateway_of(self.iface)
+            if not self.gw: raise CapError(f"no default gateway on {self.iface}")
+        except CapError as ex:
+            self.emit("log",HIGH,f"eth: {ex}"); self.emit("dead","eth",None); return
+        self.emit("log",UNK,f"eth: gateway {self.gw} on {self.iface}")
+        while not stop.is_set():
+            try:
+                self.query_router(); self.sweep(stop)
+            except Exception:
+                logerr("eth loop"); self.emit("log",MED,"eth: round error (errors.log)")
+            for _ in range(int(max(30,self.cfg["eth_interval"])*10)):
+                if stop.is_set(): break
+                time.sleep(0.1)
+
+    def _local_ip(self):
+        ip,_=subnet_of(self.iface); return ip
+
+    def _add(self,ip,depth,parent,**kw):
+        if ip==self._local_ip(): return None
+        mac=neigh_mac(ip,self.iface) or ip_mac(ip)
+        e=self.store.upsert(mac,-42,src="eth",ip=ip,depth=depth,parent=parent,**kw)
+        if e: self.cls.run(e)
+        return e
+
+    def query_router(self):
+        self.store.ask(self.gw,"ASKING",f"router {self.gw}: who is on your LAN?")
+        r=self._add(self.gw,1,"",ble={"router":True})
+        if not r: return
+        self.gw_mac=r.mac
+        if self.fp and r.model: return
+        val=self.ssdp(self.gw) or self.http_fp(self.gw) or self.snmp(self.gw)
+        if val:
+            r.model=val[:40]; self.fp=True
+            self.store.ask(self.gw,"REPLY",f"router identified: {r.model}")
+            self.emit("log",MED,f"gateway {self.gw}: {r.model}"); self.cls.run(r)
+        else:
+            self.store.ask(self.gw,"NO REPLY","router: SSDP/SNMP closed, no banner")
+
+    def ssdp(self,gw):
+        msg=(b"M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\n"
+             b'MAN: "ssdp:discover"\r\nMX: 2\r\nST: ssdp:all\r\n\r\n')
+        urls=[]
+        try:
+            s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
+            s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); s.settimeout(1.2)
+            try: s.setsockopt(socket.SOL_SOCKET,socket.SO_BINDTODEVICE,self.iface.encode())
+            except Exception: pass
+            s.sendto(msg,("239.255.255.250",1900))
+            end=now()+2.2
+            while now()<end:
+                try: data,addr=s.recvfrom(2048)
+                except socket.timeout: break
+                if addr[0]!=gw: continue
+                m=re.search(rb"LOCATION:\s*(\S+)",data,re.I)
+                if m: urls.append(m.group(1).decode("utf8","replace"))
+            s.close()
+        except Exception: pass
+        for url in urls[:2]:
+            try:
+                u=url.split("//",1)[-1]; host,_,rest=u.partition("/")
+                host,_,port=host.partition(":")
+                body=self._http(host,int(port or 80),"/"+rest if rest else "/",12000)
+                for tag in ("friendlyName","modelName","manufacturer"):
+                    m=re.search(rf"<{tag}>(.*?)</{tag}>",body,re.S|re.I)
+                    if m:
+                        v=re.sub(r"\s+"," ",m.group(1)).strip()
+                        if len(v)>2: return v
+            except Exception: continue
+        return ""
+
+    def _http(self,ip,port,path,maxlen=4000):
+        try:
+            with socket.create_connection((ip,port),2.0) as c:
+                c.settimeout(2.0)
+                c.sendall(f"GET {path} HTTP/1.0\r\nHost: {ip}\r\nUser-Agent: warden\r\n\r\n".encode())
+                buf=b""
+                while len(buf)<maxlen:
+                    try: chunk=c.recv(2048)
+                    except socket.timeout: break
+                    if not chunk: break
+                    buf+=chunk
+                return buf.decode("utf8","replace")
+        except Exception: return ""
+
+    def http_fp(self,gw):
+        for port in (80,8080,443,8000,8443):
+            r=self._http(gw,port,"/",6000)
+            if not r: continue
+            srv=re.search(r"(?im)^server:\s*(.+)$",r)
+            ttl=re.search(r"(?is)<title>(.*?)</title>",r)
+            bits=[]
+            if srv: bits.append(srv.group(1).strip()[:40])
+            if ttl:
+                t=re.sub(r"\s+"," ",ttl.group(1)).strip()
+                if t: bits.append(t[:40])
+            if bits: return " / ".join(bits)
+        return ""
+
+    def snmp(self,gw,community="public"):
+        oid=bytes([0x2b,6,1,2,1,1,1,0])
+        vb=bytes([0x30,len(oid)+4])+bytes([0x06,len(oid)])+oid+bytes([0x05,0])
+        pdu=bytes([0xa0,len(vb)+12,0x02,0x04,0,0,0,1,0x02,0x01,0,0x02,0x01,0])+vb
+        pkt=bytes([0x30,len(pdu)+9,0x02,0x01,0x01,0x04,len(community)])+community.encode()+pdu
+        try:
+            s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.settimeout(1.5)
+            s.sendto(pkt,(gw,161)); data,_=s.recvfrom(2048); s.close()
+        except Exception: return ""
+        out=[]; i=0
+        while i<len(data):
+            if data[i]==0x04 and i+1<len(data):
+                ln=data[i+1]
+                if 4<ln<80 and i+2+ln<=len(data):
+                    txt=data[i+2:i+2+ln].decode("utf8","replace")
+                    if txt.isprintable(): out.append(txt)
+                i+=2+ln
+            else: i+=1
+        return " ".join(out)[:120]
+
+    def enrich(self,ip,mac):
+        name=""
+        try: name=socket.gethostbyaddr(ip)[0]
+        except Exception: pass
+        if not name:
+            r=self._http(ip,80,"/",1800)
+            t=re.search(r"(?is)<title>(.*?)</title>",r)
+            if t: name=re.sub(r"\s+"," ",t.group(1)).strip()[:34]
+        if name and not name.replace(".","").isdigit():
+            e=self.store.upsert(mac,-42,src="eth",ip=ip,ssid=name[:34])
+            if e: self.cls.run(e)
+
+    def _tcp(self,ip,port,t=0.45):
+        try:
+            with socket.create_connection((ip,port),t): return True
+        except Exception: return False
+
+    def ask_host(self,e):
+        ip=e.ip
+        self.store.ask(e.mac,"ASKING",f"ask {ip}: what do you expose?")
+        hits=[]
+        for port in (22,80,443,554,8080,9100):
+            if self._tcp(ip,port): hits.append(port)
+        title=""
+        for port in (80,8080,8000):
+            r=self._http(ip,port,"/",2000)
+            t=re.search(r"(?is)<title>(.*?)</title>",r)
+            if t: title=re.sub(r"\s+"," ",t.group(1)).strip()[:40]; break
+        if hits or title:
+            with self.store.lock: e.replied+=1
+            parts=[]
+            if hits: parts.append("open "+",".join(map(str,hits)))
+            if title: parts.append('title "%s"'%title)
+            self.store.ask(e.mac,"REPLY",f"{ip}: "+" | ".join(parts))
+            if title and not e.ssid: e.ssid=title; self.cls.run(e)
+        else:
+            self.store.ask(e.mac,"NO REPLY",f"{ip}: probed ports closed")
+
+    def reprobe_router(self):
+        self.store.ask(self.gw,"ASKING",f"router {self.gw}: re-enumerate LAN")
+        before=len(self.hosts)
+        self.query_router(); self.sweep(None)
+        d=len(self.hosts)-before
+        if d>0:
+            with self.store.lock:
+                for x in self.store.ents.values():
+                    if x.ip==self.gw: x.replied+=1
+            self.store.ask(self.gw,"REPLY",f"router returned {d} new host(s)")
+        else:
+            self.store.ask(self.gw,"REPLY","router: no change")
+
+    def sweep(self,stop):
+        ip,_=subnet_of(self.iface)
+        if not ip: return
+        base=ip.rsplit(".",1)[0]
+        targets=[f"{base}.{n}" for n in range(1,255) if f"{base}.{n}"!=ip]
+        def ping(t):
+            subprocess.run(["ping","-c1","-W1","-n","-q",t],stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL,timeout=2)
+        with ThreadPoolExecutor(max_workers=48) as ex:
+            list(ex.map(ping,targets))
+        fresh=[]
+        for line in _run(["ip","neigh","show","dev",self.iface]).splitlines():
+            m=re.match(r"(\d+\.\d+\.\d+\.\d+).*lladdr ([0-9a-f:]{17})",line)
+            if not m: continue
+            host,mac=m.group(1),m.group(2)
+            if host==ip or host==self.gw or host in self.hosts: continue
+            self.hosts.add(host)
+            e=self.store.upsert(mac,-42,src="eth",ip=host,depth=2,parent=self.gw_mac or self.gw)
+            if e:
+                self.cls.run(e); fresh.append((host,mac))
+                self.emit("log",e.tier,f"wired host {host} {e.name[:18]}")
+        if fresh:
+            self.store.ask(self.gw,"REPLY",f"router answered: {len(fresh)} wired host(s) resolved")
+            with ThreadPoolExecutor(max_workers=12) as ex:
+                list(ex.map(lambda a:self.enrich(*a),fresh[:40]))
+        self.emit("log",UNK,f"eth sweep: {len(self.hosts)} hosts ({len(fresh)} new)")
+
+class ManagedScan:
+    def __init__(self,iface,store,cfg,cls,emit):
+        self.iface,self.store,self.cfg,self.cls,self.emit=iface,store,cfg,cls,emit
+        self.last_warn=0
+    def run(self,stop):
+        self.emit("log",MED,"wifi: managed scan (APs only, no client devices)")
+        while not stop.is_set():
+            got=False
+            if shutil.which("nmcli"):
+                out=_run(["nmcli","-t","-f","BSSID,SSID,SIGNAL,FREQ,SECURITY",
+                          "dev","wifi","list","--rescan","yes"],25)
+                if out: self.parse_nmcli(out); got=True
+            if not got:
+                out=_run(["iw","dev",self.iface,"scan"],25) or _run(["sudo","-n","iw","dev",self.iface,"scan"],25)
+                if out: self.parse_iw(out); got=True
+            if not got and now()-self.last_warn>30:
+                self.last_warn=now()
+                self.emit("log",MED,"wifi: scan denied - use sudo")
+            for _ in range(45):
+                if stop.is_set(): break
+                time.sleep(0.1)
+    @staticmethod
+    def split_nm(line):
+        return [p.replace("\\:",":") for p in re.split(r"(?<!\\):",line)]
+    def parse_nmcli(self,out):
+        for line in out.splitlines():
+            p=self.split_nm(line)
+            if len(p)<5: continue
+            bssid,ssid,sig,freq,sec=p[0],p[1],p[2],p[3],p[4]
+            if not re.match(r"^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$",bssid): continue
+            try:
+                dbm=int(sig)//2-100; f=int(freq.split()[0])
+            except Exception: continue
+            e=self.store.upsert(bssid.lower(),dbm,src="wifi",ssid=ssid,ch=freq_ch(f),
+                                ble={"open":sec in ("","--")})
+            if e: self.cls.run(e); e.consent="managed"
+    def parse_iw(self,out):
+        cur=None; sig=None; ssid=""; ch=0; op=True
+        for line in out.splitlines()+["BSS END"]:
+            if line.startswith("BSS "):
+                if cur: self.add(cur,sig,ssid,ch,op)
+                m=re.search(r"BSS ([0-9a-f:]{17})",line)
+                cur=m.group(1) if m else None; sig=None; ssid=""; ch=0; op=True
+            elif cur:
+                if "signal:" in line:
+                    m=re.search(r"signal:\s*(-?\d+)",line)
+                    if m: sig=int(m.group(1))
+                elif "freq:" in line:
+                    m=re.search(r"freq:\s*(\d+)",line)
+                    if m: ch=freq_ch(int(m.group(1)))
+                elif "SSID:" in line: ssid=line.split("SSID:",1)[1].strip()
+                elif "RSN:" in line or "WPA:" in line: op=False
+    def add(self,mac,sig,ssid,ch,op):
+        if not mac or sig is None: return
+        e=self.store.upsert(mac,sig,src="wifi",ssid=ssid,ch=ch,ble={"open":op} if op else {})
+        if e: self.cls.run(e); e.consent="managed"
+
+class PyCapture:
+    def __init__(self,iface,store,cfg,cls,emit):
+        self.iface,self.store,self.cfg,self.cls,self.emit=iface,store,cfg,cls,emit
+    @staticmethod
+    def _sig(f):
+        sizes={0:(8,8),1:(1,1),2:(1,1),3:(4,2),4:(1,1),5:(1,1),6:(1,1),7:(2,2),8:(2,2),
+               9:(2,2),10:(2,2),11:(1,1),12:(1,1),13:(8,4),14:(3,1),15:(8,4),16:(12,2),
+               17:(12,8),18:(12,2),19:(12,2),20:(12,2),21:(4,4),22:(4,4)}
+        off,idx=4,0
+        while off+4<=len(f) and idx<96:
+            w=struct.unpack_from("<I",f,off)[0]; off+=4
+            if w==0: break
+            for bit in range(32):
+                if not w&(1<<bit): continue
+                fi=idx+bit; sz,al=sizes.get(fi,(1,1))
+                off=(off+al-1)&~(al-1)
+                if off+sz>len(f): return None
+                if fi==5: return struct.unpack_from("<b",f,off)[0]
+                off+=sz
+            idx+=32
+        return None
+    def run(self,stop):
+        try:
+            validate_iface(self.iface)
+            s=socket.socket(socket.AF_PACKET,socket.SOCK_RAW,0x0003)
+            s.bind((self.iface,0)); s.settimeout(1.0)
+        except Exception as ex:
+            self.emit("log",HIGH,f"wifi capture failed: {ex}"); self.emit("dead","wifi",None); return
+        self.emit("log",UNK,f"capture: python af_packet on {self.iface}")
+        chans=self.cfg["channels"]; k=0; last=0
+        while not stop.is_set():
+            if now()-last>self.cfg["dwell"]/1000:
+                subprocess.run(["iw","dev",self.iface,"set","channel",str(chans[k%len(chans)])],
+                               stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+                k+=1; last=now()
+            try: f=s.recv(4096)
+            except socket.timeout: continue
+            except Exception: break
+            if len(f)<40: continue
+            rl=f[2]|(f[3]<<8)
+            if rl<8 or rl+24>len(f): continue
+            sig=self._sig(f)
+            if sig is None: continue
+            m=f[rl:]; fc=m[0]|(m[1]<<8)
+            if (fc>>2)&3: continue
+            sub=(fc>>4)&15
+            off = 36 if sub in (8,5) else 24 if sub==4 else 28 if sub in (0,2) else None
+            if off is None or len(m)<off: continue
+            ssid,op,wps="",True,False
+            i=off
+            while i+2<=len(m):
+                iid,ln=m[i],m[i+1]
+                if i+2+ln>len(m): break
+                if iid==0: ssid=m[i+2:i+2+ln].decode("utf8","replace").strip("\x00")
+                elif iid==48: op=False
+                elif iid==221 and ln>=4 and m[i+2:i+6]==b"\x00\x50\xf2\x04": wps=True
+                i+=2+ln
+            mac=":".join(f"{b:02x}" for b in m[10:16])
+            e=self.store.upsert(mac,sig,src="wifi",ssid=ssid,ch=chans[k%len(chans)],
+                                ble={"open":op,"wps":wps} if (op or wps) else {})
+            if e: self.cls.run(e)
+        try: s.close()
+        except Exception: pass
+
+class RustPump:
+    def __init__(self,binp,iface,cfg,store,cls,emit):
+        self.binp,self.iface,self.cfg,self.store,self.cls,self.emit=binp,iface,cfg,store,cls,emit
+    def run(self,stop):
+        try:
+            p=subprocess.Popen([self.binp,"--iface",self.iface,
+                "--channels",",".join(map(str,self.cfg["channels"])),
+                "--dwell",str(self.cfg["dwell"])],
+                stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,bufsize=1)
+        except Exception as ex:
+            self.emit("log",HIGH,f"sidecar failed: {ex}"); self.emit("dead","wifi",None); return
+        self.emit("log",UNK,"capture: rust sidecar")
+        for line in p.stdout:
+            if stop.is_set(): break
+            try: d=json.loads(line)
+            except Exception: continue
+            e=self.store.upsert(d["mac"],d["rssi"],src="wifi",ssid=d.get("ssid",""),ch=d.get("ch"),
+                                ble={"open":d.get("open"),"wps":d.get("wps")} if (d.get("open") or d.get("wps")) else {})
+            if e: self.cls.run(e)
+        try: p.terminate()
+        except Exception: pass
+
+class Ble:
+    """LE at full duty, active bursts, classic inquiry, per-device asks."""
+    def __init__(self,dev,store,cls,emit):
+        self.dev,self.store,self.cls,self.emit=dev,store,cls,emit
+        self.lock=threading.RLock()
+        self.hits=defaultdict(list); self.hashes={}; self.seen={}; self.devices=set()
+        self.adv=0
+    def _cmd(self,s,op,pl=b"",wait=True):
+        try: s.send(bytes([1,op&0xFF,(op>>8)&0xFF,len(pl)])+pl)
+        except Exception as ex:
+            self.emit("log",MED,f"bt send {op:04x} failed: {ex}"); return -1
+        if not wait: return 0
+        end=time.time()+1.2
+        while time.time()<end:
+            try: ev=s.recv(1024)
+            except socket.timeout: continue
+            except Exception: return -1
+            if not ev or ev[0]!=4: continue
+            if ev[1]==0x0E and len(ev)>6:
+                if (ev[4]|(ev[5]<<8))==op: return ev[6]
+            elif ev[1]==0x0F and len(ev)>6:
+                if (ev[5]|(ev[6]<<8))==op: return ev[3]
+            else: self.handle(ev)
+        return None
+    def run(self,stop):
+        idx=dev_index(self.dev)
+        _run(["hciconfig",self.dev,"up"],5)
+        s=None
+        for _ in range(2):
+            try:
+                s=socket.socket(31,socket.SOCK_RAW,1); s.bind((idx,0)); break
+            except Exception as ex:
+                s=None; self.emit("log",MED,f"bt bind failed ({ex})"); time.sleep(0.5)
+        if not s: return self._fallback(stop)
+        s.settimeout(0.5)
+        try:
+            st=self._cmd(s,0x0C03)
+            if st: self.emit("log",MED,f"bt reset status {st}")
+            time.sleep(0.3)
+            st=self._cmd(s,0x200B,b"\x00\x10\x00\x10\x00\x00")
+            if st: self.emit("log",MED,f"bt scan params status {st}")
+            st=self._cmd(s,0x200C,b"\x01")
+            if st:
+                self.emit("log",MED,f"bt scan enable status {st} - falling back")
+                try: s.close()
+                except Exception: pass
+                return self._fallback(stop)
+        except Exception as ex:
+            self.emit("log",MED,f"bt setup failed: {ex}")
+            try: s.close()
+            except Exception: pass
+            return self._fallback(stop)
+        self.emit("log",UNK,f"bt: LE 100% duty + inquiry on {self.dev}")
+        last_inq=0.0; last_hb=time.time(); last_ext=0.0
+        while not stop.is_set():
+            try: pkt=s.recv(2048)
+            except socket.timeout: pkt=b""
+            except Exception: break
+            if pkt: self.handle(pkt)
+            t=time.time()
+            if t-last_ext>20:
+                last_ext=t
+                self._cmd(s,0x200C,b"\x01\x01",wait=False); time.sleep(0.7)
+                self._cmd(s,0x200C,b"\x00\x01",wait=False)
+            if t-last_inq>25:
+                last_inq=t
+                self._cmd(s,0x0401,b"\x33\x8B\x9E\x08\x00",wait=False)
+            if t-last_hb>10:
+                hb=t-last_hb; last_hb=t
+                self.emit("log",UNK,f"bt: {self.adv} adv, {len(self.devices)} devices")
+                if self.adv==0 and hb>9:
+                    self.emit("log",MED,"bt: no adverts - another scanner may hold hci")
+        try: s.close()
+        except Exception: pass
+    def handle(self,pkt):
+        if len(pkt)<8 or pkt[0]!=4: return
+        ev=pkt[1]
+        if ev==0x02:
+            try:
+                n=pkt[2]
+                for i in range(n):
+                    o=3+i*14
+                    if o+14>len(pkt): break
+                    addr=":".join(f"{b:02x}" for b in pkt[o:o+6][::-1])
+                    cls=":".join(f"{b:02x}" for b in pkt[o+9:o+12][::-1])
+                    self._rec(addr,-68,src="bt",ble={"classic":True,"cls":cls})
+            except Exception: return
+        elif ev==0x3E and len(pkt)>5 and pkt[3] in (0x02,0x04):
+            try:
+                n=pkt[4]; i=5
+                for _ in range(n):
+                    if i+9>len(pkt): break
+                    addr=":".join(f"{b:02x}" for b in pkt[i+2:i+8][::-1])
+                    dl=pkt[i+8]; data=pkt[i+9:i+9+dl]
+                    rssi=(pkt[i+9+dl]-256) if i+9+dl<len(pkt) else -90
+                    i+=10+dl
+                    self._adv(addr,rssi,data)
+            except Exception: return
+    def _rec(self,addr,rssi,src="ble",ble=None,ssid=""):
+        t=time.time()
+        with self.lock:
+            if t-self.seen.get(addr,0)<0.4: return
+            self.seen[addr]=t
+            self.hits[addr].append((t,rssi))
+            if len(self.hits[addr])>40: self.hits[addr]=self.hits[addr][-40:]
+            self.adv+=1; self.devices.add(addr)
+        e=self.store.upsert(addr,rssi,src=src,ssid=ssid,ble=ble or {})
+        if e: self.cls.run(e)
+    def _adv(self,addr,rssi,data):
+        flags={}; i=0; ssid=""
+        while i+2<=len(data):
+            ln,ad=data[i],data[i+1]
+            if ln==0 or i+1+ln>len(data): break
+            v=data[i+2:i+1+ln]
+            if ad==0xFF and v[:2]==b"\x4c\x00" and v[2] in (0x12,0x0F,0x19,0x10,0x05): flags["findmy"]=True
+            if ad==0xFF and v[:2]==b"\x02\x01": flags["tile"]=True
+            if ad==0x09: ssid=v.decode("utf8","replace")
+            i+=1+ln
+        h=hash(bytes(data))
+        prev=self.hashes.get(addr)
+        if prev is not None and prev!=h: flags["rotated"]=True
+        self.hashes[addr]=h
+        self._rec(addr,rssi,ssid=ssid,ble=flags)
+    def ask(self,mac):
+        t=time.time()
+        with self.lock:
+            hist=[r for (ts,r) in self.hits.get(mac,[]) if t-ts<5]
+        if not hist: return ("absent",-90.0,0)
+        return ("present",sum(hist)/len(hist),len(hist))
+    def _fallback(self,stop):
+        if shutil.which("hcitool"):
+            try:
+                p=subprocess.Popen(["hcitool","-i",self.dev,"lescan","--duplicates","--passive"],
+                                   stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True)
+                self.emit("log",UNK,"ble: hcitool fallback (no rssi)")
+                for line in p.stdout:
+                    if stop.is_set(): break
+                    m=re.match(r"([0-9A-F:]{17})\s+(.*)",line.strip())
+                    if m: self._rec(m.group(1).lower(),-70,ssid=m.group(2).strip())
+                return
+            except Exception as ex: self.emit("log",MED,f"hcitool fallback failed: {ex}")
+        if shutil.which("bluetoothctl"):
+            try:
+                p=subprocess.Popen(["bluetoothctl","--timeout","15","scan","le"],
+                                   stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True)
+                self.emit("log",UNK,"ble: bluetoothctl fallback (no rssi)")
+                for line in p.stdout:
+                    if stop.is_set(): break
+                    m=re.search(r"Device ([0-9A-F:]{17})\s*(.*)",line)
+                    if m: self._rec(m.group(1).lower(),-70,ssid=m.group(2).strip())
+                return
+            except Exception as ex: self.emit("log",MED,f"bluetoothctl fallback failed: {ex}")
+        self.emit("log",MED,"bt: raw, hcitool and bluetoothctl all unavailable")
+        self.emit("dead","bt",None)
+
+DEMO_NAMES=["Flock-3f2a","Cell 41022 / 0x1A3","PD-MDT-117","Axis-00412","DIRECT-7x-Apple",
+ "Uconnect-2210","Eagle-FD-04","HOME-4C21","NETGEAR73","Tesla Model 3","Ring-9a2c",
+ "Garmin-Dash","Sierra-Wireless","hp-print-4f","WatchGuard-AP","Vantrue-70"]
+DEMO_MACS=["e4:aa:5d:3f:2a:11","00:a0:57:1a:3c:22","b4:0f:3b:11:70:33","ac:cc:8e:00:41:24",
+ "3c:2a:f4:7d:01:55","00:1e:ca:22:10:66","00:1a:3f:04:fd:77","a0:40:a0:4c:21:88",
+ "20:4e:7f:73:11:99","c8:3f:26:aa:12:01","54:e0:19:9a:2c:02","00:0d:28:44:33:03"]
+
+class Demo:
+    def __init__(self,store,cls,emit): self.store,self.cls,self.emit=store,cls,emit; self.k=0
+    def run(self,stop):
+        self.emit("log",UNK,"capture: demo generator")
+        e=self.store.upsert(ip_mac("192.168.1.1"),-42,src="eth",ip="192.168.1.1",
+                            depth=1,model="Archer AX21",ble={"router":True})
+        if e: self.cls.run(e)
+        while not stop.is_set():
+            self.k+=1
+            nm=random.choice(DEMO_NAMES)
+            mac=DEMO_MACS[abs(hash(nm))%len(DEMO_MACS)]
+            if self.k%11==0:
+                mac=":".join(f"{random.randint(0,255):02x}" for _ in range(6))
+                mac=mac[0]+"2"+mac[2:]; nm=""
+            base=-52-random.random()*44
+            if self.k%23==0: base+=12
+            e=self.store.upsert(mac,base,src=random.choice(["wifi","wifi","ble"]),ssid=nm)
+            if e:
+                e.depth=random.choice([1,1,1,2,2,3]); self.cls.run(e)
+            time.sleep(0.5)
+
+class Walker:
+    """Asks neighbours what is near them: SA-spoof on radio, service probe on wire."""
+    ASKABLE = ("open-ap","client","wpa2","managed","wired","ble","bt")
+    def __init__(self,store,cfg,inj,ethp,blep,emit):
+        self.store,self.cfg,self.inj,self.ethp,self.blep,self.emit=store,cfg,inj,ethp,blep,emit
+    def run(self,stop):
+        have_inj=bool(self.inj and self.inj.open())
+        self.emit("log",UNK,"asker: "+("sa-spoof + service probe" if have_inj
+                                        else "service probe only (no injection)"))
+        if not have_inj and not self.ethp:
+            self.emit("log",MED,"asker idle: no injection, no wired path"); return
+        asked={}; self.idle=0
+        while not stop.is_set():
+            time.sleep(0.5)
+            cd=self.cfg["ask_cooldown"]
+            with self.store.lock:
+                cand=[e for e in self.store.ents.values()
+                      if e.consent in self.ASKABLE and e.depth<=self.cfg["max_depth"]
+                      and now()-e.last<300 and now()-asked.get(e.mac,0)>cd]
+            if not cand:
+                self.idle+=1
+                if self.idle%40==0:
+                    by={}
+                    for x in self.store.ents.values(): by[x.consent]=by.get(x.consent,0)+1
+                    self.emit("log",MED,"asker idle: "+(", ".join(f"{k}={v}" for k,v in by.items()) or "no contacts"))
+            else:
+                self.idle=0
+            cand.sort(key=lambda e:(e.depth,-e.rssi))
+            for e in cand[:4]:
+                if stop.is_set(): break
+                asked[e.mac]=now()
+                with self.store.lock:
+                    e.asks+=1; self.store.nasks+=1
+                try:
+                    if e.src=="eth" and self.ethp and e.ip:
+                        if e.ble.get("router"): self.ethp.reprobe_router()
+                        else: self.ethp.ask_host(e)
+                    elif e.src in ("ble","bt") and self.blep:
+                        st,rssi,_=self.blep.ask(e.mac)
+                        if st=="present":
+                            with self.store.lock: e.replied+=1
+                            rot=", payload rotating" if e.ble.get("rotated") else ""
+                            self.store.ask(e.mac,"REPLY",f"{e.name[:20]}: present at {rssi:.0f} dBm{rot}")
+                        else:
+                            self.store.ask(e.mac,"NO REPLY",f"{e.name[:20]}: gone from range")
+                    elif have_inj and e.src=="wifi":
+                        self.spoof(e)
+                    else:
+                        self.store.ask(e.mac,"NO REPLY",f"{e.name[:20]}: no path to ask")
+                except Exception:
+                    logerr("walker ask")
+                    self.store.ask(e.mac,"NO REPLY",f"{e.name[:20]}: ask error (errors.log)")
+        if self.inj: self.inj.close()
+    def spoof(self,e):
+        who=f"{e.name[:20]} ({e.mac})"
+        self.store.ask(e.mac,"ASKING",f"ask {who} via SA-spoof: anything near you?")
+        before=set(self.store.ents)
+        if not self.inj.probe_as(e.mac,(e.ssid or "")[:32].encode()):
+            self.store.ask(e.mac,"NO REPLY",f"{who}: injection refused"); return
+        time.sleep(self.cfg["dwell"]/1000)
+        with self.store.lock: new=list(set(self.store.ents)-before)
+        if new:
+            with self.store.lock: e.replied+=1
+            self.store.ask(e.mac,"REPLY",f"{who} answered with {len(new)} new device(s)")
+            for nm in new:
+                n=self.store.ents[nm]
+                n.depth=min(self.cfg["max_depth"],e.depth+1); n.parent=e.mac
+                self.emit("log",UNK,f"hop {n.depth} via {e.mac} -> {nm}")
+        else:
+            self.store.ask(e.mac,"REPLY",f"{who}: nothing new in range")
+
+
+DEFAULTS={"max_depth":3,"dwell":120,"channels":CH_ALL,"fire_high":True,"fps":120,
+          "ignore_random":False,"iface":"","ble":"","eth_iface":"","eth_interval":90,
+          "ask_cooldown":15,"mode":"all","export_dir":str(STATE)}
+def load_cfg():
+    c=dict(DEFAULTS)
+    if CONF.exists():
+        try:
+            d=json.loads(CONF.read_text())
+            if not d.get("channels"): d["channels"]=CH_ALL
+            c.update(d)
+        except Exception: pass
+    return c
+def save_cfg(c):
+    try: CONF.write_text(json.dumps(c,indent=1))
+    except Exception: pass
+
+RUST_SRC = r'''
+use std::collections::HashMap;
+use std::env; use std::io::{self,Write}; use std::process::Command;
+use std::sync::atomic::{AtomicU32,Ordering}; use std::sync::Arc;
+use std::thread; use std::time::{Duration,Instant};
+const AF_PACKET:i32=17; const SOCK_RAW:i32=3; const ETH_P_ALL:u16=0x0003;
+#[repr(C)] struct Sll{fam:u16,proto:u16,idx:i32,htype:u16,ptype:u8,halen:u8,addr:[u8;8]}
+extern "C"{fn socket(d:i32,t:i32,p:i32)->i32;fn bind(fd:i32,a:*const Sll,l:u32)->i32;
+fn recv(fd:i32,b:*mut u8,l:usize,f:i32)->isize;fn close(fd:i32)->i32;
+fn if_nametoindex(n:*const u8)->u32;}
+fn htons(x:u16)->u16{x.to_be()}
+fn field(i:usize)->(usize,usize){match i{0=>(8,8),1..=2=>(1,1),3=>(4,2),4..=6=>(1,1),
+ 7..=10=>(2,2),11..=12=>(1,1),13=>(8,4),14=>(3,1),15=>(8,4),16=>(12,2),17=>(12,8),
+ 18..=20=>(12,2),21..=22=>(4,4),_=>(1,1)}}
+fn rt_signal(b:&[u8])->Option<i8>{if b.len()<8{return None}let mut off=4usize;let mut idx=0usize;
+ loop{if off+4>b.len(){return None}let w=u32::from_le_bytes([b[off],b[off+1],b[off+2],b[off+3]]);off+=4;
+  if w==0{break}for bit in 0..32{if w&(1<<bit)==0{continue}let fi=idx+bit;let(sz,al)=field(fi);
+   off=(off+al-1)&!(al-1);if off+sz>b.len(){return None}if fi==5{return Some(b[off] as i8)}off+=sz;}
+  idx+=32;if idx>96{return None}}None}
+fn hex(m:&[u8])->String{m.iter().map(|x|format!("{:02x}",x)).collect::<Vec<_>>().join(":")}
+fn ies(b:&[u8])->(String,bool,bool){let mut ssid=String::new();let mut open=true;let mut wps=false;
+ let mut i=0usize;while i+2<=b.len(){let id=b[i];let ln=b[i+1] as usize;if i+2+ln>b.len(){break}
+  let v=&b[i+2..i+2+ln];match id{0=>ssid=String::from_utf8_lossy(v).replace('\u{0}',"").replace('\u{fffd}',"?"),
+  48=>open=false,221=>{if ln>=4&&&v[0..4]==&[0x00u8,0x50,0xf2,0x04]{wps=true}},_=>{}}i+=2+ln;}(ssid,open,wps)}
+fn esc(s:&str)->String{let mut o=String::from("\"");for c in s.chars(){match c{'"'=>o.push_str("\\\""),
+ '\\'=>o.push_str("\\\\"),c if (c as u32)<0x20=>o.push_str(&format!("\\u{:04x}",c as u32)),c=>o.push(c)}}
+ o.push('"');o}
+fn main(){let a:Vec<String>=env::args().collect();let mut iface=String::new();
+ let mut chans:Vec<u32>=vec![1,6,11];let mut dwell=120u64;let mut i=1;
+ while i<a.len(){match a[i].as_str(){"--iface"=>{iface=a[i+1].clone();i+=2}
+  "--channels"=>{chans=a[i+1].split(',').filter_map(|x|x.trim().parse().ok()).collect();i+=2}
+  "--dwell"=>{dwell=a[i+1].parse().unwrap_or(120);i+=2}_=>i+=1}}
+ if iface.is_empty(){eprintln!("need --iface");std::process::exit(2)}
+ let cname=format!("{}\0",iface);let idx=unsafe{if_nametoindex(cname.as_ptr())};
+ if idx==0{eprintln!("no iface {}",iface);std::process::exit(3)}
+ let proto=htons(ETH_P_ALL);let fd=unsafe{socket(AF_PACKET,SOCK_RAW,proto as i32)};
+ if fd<0{eprintln!("socket fail (root?)");std::process::exit(4)}
+ let sll=Sll{fam:AF_PACKET as u16,proto,idx:idx as i32,htype:1,ptype:0,halen:6,addr:[0;8]};
+ if unsafe{bind(fd,&sll,std::mem::size_of::<Sll>() as u32)}<0{eprintln!("bind fail");std::process::exit(5)}
+ let ch=Arc::new(AtomicU32::new(chans[0]));let ch2=ch.clone();let ic=iface.clone();
+ thread::spawn(move||{let mut k=0usize;loop{let c=chans[k%chans.len()];ch2.store(c,Ordering::Relaxed);
+  let _=Command::new("iw").args(["dev",&ic,"set","channel",&c.to_string()])
+   .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+  k+=1;thread::sleep(Duration::from_millis(dwell));}});
+ let mut seen:HashMap<[u8;6],Instant>=HashMap::new();let mut buf=vec![0u8;4096];
+ let so=io::stdout();let mut out=so.lock();
+ loop{let n=unsafe{recv(fd,buf.as_mut_ptr(),buf.len(),0)};if n<=0{continue}
+  let f=&buf[..n as usize];if f.len()<4{continue}
+  let rl=(f[2] as usize)|((f[3] as usize)<<8);if rl<8||rl+24>f.len(){continue}
+  let sig=match rt_signal(f){Some(s)=>s,None=>continue};let m=&f[rl..];
+  let fc=u16::from_le_bytes([m[0],m[1]]);let typ=(fc>>2)&3;let sub=(fc>>4)&15;
+  if typ!=0{continue}
+  let (sa,ieoff)=match sub{8|5=>(hex(&m[10..16]),36),4=>(hex(&m[10..16]),24),
+   0|2=>(hex(&m[10..16]),28),_=>continue};
+  if m.len()<ieoff{continue}let(ssid,open,wps)=ies(&m[ieoff..]);
+  let key:[u8;6]=[m[10],m[11],m[12],m[13],m[14],m[15]];let t=Instant::now();
+  if let Some(p)=seen.get(&key){if t.duration_since(*p)<Duration::from_millis(300){continue}}
+  seen.insert(key,t);
+  let line=format!("{{\"t\":{},\"src\":\"wifi\",\"mac\":\"{}\",\"rssi\":{},\"ch\":{},\"ssid\":{},\"open\":{},\"wps\":{}}}\n",
+   std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis(),
+   sa,sig,ch.load(Ordering::Relaxed),esc(&ssid),open,wps);
+  let _=out.write_all(line.as_bytes());let _=out.flush();}}
+'''
+
+def build_sidecar():
+    rustc=shutil.which("rustc")
+    if not rustc: return None
+    src=STATE/"warden_rs.rs"; binp=STATE/"warden-rs"
+    if binp.exists() and (not src.exists() or binp.stat().st_mtime>=src.stat().st_mtime):
+        return str(binp)
+    src.write_text(RUST_SRC)
+    try:
+        subprocess.run([rustc,"-O","-o",str(binp),str(src)],check=True,
+                       stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,timeout=240)
+        return str(binp)
+    except Exception: return None
+
+class App:
+    def __init__(self,root,cfg,demo=False):
+        self.root,self.cfg=root,cfg
+        self.store=Store(); self.cls=Classifier(cfg)
+        self.q=queue.Queue(); self.stop=threading.Event()
+        self.running=False; self.forced_demo=demo; self.demo=False
+        self.sel=None; self.page="sweep"; self.angle=0.0; self.filter=""
+        self.msg="ready"; self.msg_col=COL["cyan"]; self.msg_t=0
+        self.ticks=0; self.frame=0; self.active=0; self.armed=()
+        self.tpx=0.0; self.tpy=0.0; self.tscale=1.0; self._drag=None
+        self.mode_var=tk.StringVar(value=cfg.get("mode","all"))
+        self.wifi=[]; self.bt=[]; self.eth=[]; self.threads=[]
+        self._last=time.perf_counter()
+        self.build(); self.scan_hw()
+        self.root.after(100,self.drain); self.root.after(250,self.data_tick)
+        self.root.protocol("WM_DELETE_WINDOW",self.quit)
+        self.root.after(350,self.boot)
+        self.animate()
+        if os.geteuid()!=0: self.log(MED,"not root - sudo for monitor mode and raw BT")
+
+    def build(self):
+        r=self.root
+        r.title("WARDEN — counter-surveillance")
+        r.configure(bg=COL["bg"]); r.geometry("1360x860"); r.minsize(1080,680)
+        m=tk.Menu(r,bg=COL["panel"],fg=COL["txt"],activebackground=COL["g2"],
+                  activeforeground=COL["white"],tearoff=0)
+        f=tk.Menu(m,tearoff=0,bg=COL["panel"],fg=COL["txt"],activebackground=COL["g2"])
+        f.add_command(label="Export JSON / CSV…",command=self.export)
+        f.add_separator(); f.add_command(label="Quit",command=self.quit)
+        m.add_cascade(label="File",menu=f)
+        s=tk.Menu(m,tearoff=0,bg=COL["panel"],fg=COL["txt"],activebackground=COL["g2"])
+        s.add_command(label="Start",command=self.start); s.add_command(label="Stop",command=self.stop_scan)
+        s.add_separator(); s.add_command(label="Rescan hardware",command=self.scan_hw)
+        m.add_cascade(label="Scan",menu=s)
+        h=tk.Menu(m,tearoff=0,bg=COL["panel"],fg=COL["txt"],activebackground=COL["g2"])
+        h.add_command(label="Key map",command=self.help_dialog); m.add_cascade(label="Help",menu=h)
+        r.config(menu=m)
+
+        top=tk.Frame(r,bg=COL["panel"],height=56); top.pack(fill="x",side="top"); top.pack_propagate(False)
+        tk.Label(top,text="WARDEN",bg=COL["panel"],fg=COL["g"],font=FONT_T).pack(side="left",padx=(14,8))
+        tk.Label(top,text="COUNTER-SURVEILLANCE",bg=COL["panel"],fg=COL["dim"],
+                 font=("DejaVu Sans",7,"bold")).pack(side="left",pady=(12,0))
+        self.dot=tk.Label(top,text="●",bg=COL["panel"],fg=COL["dim"],font=("DejaVu Sans",13))
+        self.dot.pack(side="left",padx=(14,4))
+        self.state_lbl=tk.Label(top,text="IDLE",bg=COL["panel"],fg=COL["dim"],font=FONT_B)
+        self.state_lbl.pack(side="left")
+        self.clock=tk.Label(top,text="",bg=COL["panel"],fg=COL["dim"],font=FONT); self.clock.pack(side="right",padx=12)
+        self.btn=tk.Button(top,text="START",command=self.toggle,bg=COL["g"],fg=COL["bg"],
+                           relief="flat",font=FONT_B,width=9,activebackground=COL["white"])
+        self.btn.pack(side="right",padx=12)
+        seg=tk.Frame(top,bg=COL["panel2"]); seg.pack(side="right",padx=(0,10),pady=14)
+        self.seg={}
+        for key in ("bt","wifi","eth","all"):
+            b=tk.Button(seg,text=MODE_LABEL[key],command=lambda k=key:self.set_mode(k),
+                        bg=COL["panel2"],fg=COL["dim"],relief="flat",
+                        font=("DejaVu Sans",7,"bold"),width=6,activebackground=COL["g2"])
+            b.pack(side="left"); self.seg[key]=b
+        tk.Label(top,text="SCAN",bg=COL["panel"],fg=COL["dim"],font=FONT).pack(side="right",padx=(0,6))
+        self.iface_var=tk.StringVar()
+        self.combo=ttk.Combobox(top,textvariable=self.iface_var,width=15,state="readonly",font=FONT)
+        self.combo.pack(side="right",padx=4,pady=14)
+        tk.Button(top,text="⟳",command=self.scan_hw,bg=COL["panel2"],fg=COL["g"],
+                  relief="flat",font=FONT_B,width=3).pack(side="right")
+        tk.Label(top,text="IFACE",bg=COL["panel"],fg=COL["dim"],font=FONT).pack(side="right",padx=(0,4))
+
+        body=tk.Frame(r,bg=COL["bg"]); body.pack(fill="both",expand=True)
+        self.rail=tk.Frame(body,bg=COL["panel"],width=188); self.rail.pack(fill="y",side="left")
+        self.rail.pack_propagate(False)
+        self.nav={}
+        for key,label,hot in NAV:
+            row=tk.Frame(self.rail,bg=COL["panel"]); row.pack(fill="x")
+            b=tk.Label(row,text=label,bg=COL["panel"],fg=COL["dim"],font=FONT,anchor="w",padx=14,pady=7)
+            b.pack(side="left",fill="x",expand=True)
+            k=tk.Label(row,text=hot,bg=COL["panel"],fg="#2f2f2f",font=FONT_XS,padx=10)
+            k.pack(side="right")
+            for w in (row,b,k): w.bind("<Button-1>",lambda e,kk=key:self.go(kk))
+            b.bind("<Enter>",lambda e,w=b,k2=k:w.config(bg=COL["panel2"]))
+            b.bind("<Leave>",lambda e,w=b,k2=k,w2=key:w.config(bg=COL["g2"] if self.page==w2 else COL["panel"]))
+            self.nav[key]=b
+        tk.Frame(self.rail,bg=COL["line"],height=1).pack(fill="x",pady=8)
+        self.rail_stats=tk.Label(self.rail,text="",bg=COL["panel"],fg=COL["dim"],font=FONT,
+                                 justify="left",anchor="w",padx=14); self.rail_stats.pack(fill="x")
+        self.rail_hw=tk.Label(self.rail,text="",bg=COL["panel"],fg=COL["dim"],font=FONT_XS,
+                              justify="left",anchor="w",padx=14,wraplength=160); self.rail_hw.pack(fill="x",pady=(8,0))
+
+        self.right=tk.Frame(body,bg=COL["panel"],width=330); self.right.pack(fill="y",side="right")
+        self.right.pack_propagate(False)
+        self.build_inspector(self.right)
+
+        self.pages=tk.Frame(body,bg=COL["bg"]); self.pages.pack(fill="both",expand=True)
+        self.frames={}
+        for k in ("sweep","topo","ents","trace","asks","log","cfg"):
+            fr=tk.Frame(self.pages,bg=COL["bg"]); fr.place(relx=0,rely=0,relwidth=1,relheight=1)
+            self.frames[k]=fr
+        self.build_sweep(self.frames["sweep"]); self.build_topo(self.frames["topo"])
+        self.build_ents(self.frames["ents"]); self.build_trace(self.frames["trace"])
+        self.build_asks(self.frames["asks"]); self.build_log(self.frames["log"])
+        self.build_cfg(self.frames["cfg"])
+
+        bar=tk.Frame(r,bg=COL["panel"],height=26); bar.pack(fill="x",side="bottom"); bar.pack_propagate(False)
+        self.chips={}
+        for t in (HIGH,UNK,MED,LOW):
+            l=tk.Label(bar,text=f"{TIER_MARK[t].strip() or '·'} {t} 0",bg=COL["panel"],
+                       fg=TIER_COL[t],font=FONT_B); l.pack(side="left",padx=(10,0)); self.chips[t]=l
+        self.armed_lbl=tk.Label(bar,text="",bg=COL["panel"],fg=COL["dim"],font=FONT)
+        self.armed_lbl.pack(side="left",padx=14)
+        self.msg_lbl=tk.Label(bar,text="",bg=COL["panel"],fg=COL["cyan"],font=FONT,anchor="e")
+        self.msg_lbl.pack(side="right",padx=10)
+        self.go("sweep")
+
+    def build_sweep(self,f):
+        wrap=tk.Frame(f,bg=COL["bg"]); wrap.pack(fill="both",expand=True,padx=10,pady=10)
+        head=tk.Frame(wrap,bg=COL["bg"]); head.pack(fill="x")
+        tk.Label(head,text="RADAR",bg=COL["bg"],fg=COL["g"],font=FONT_H).pack(side="left")
+        tk.Label(head,text="bearing inferred · 2.4 + 5 GHz · square = wired · circle = radio",
+                 bg=COL["bg"],fg=COL["dim"],font=FONT).pack(side="left",padx=8)
+        self.radar=tk.Canvas(wrap,bg="#000000",highlightthickness=1,highlightbackground=COL["line"])
+        self.radar.pack(fill="both",expand=True,pady=(6,6))
+        self.radar.bind("<Button-1>",self.pick_blip)
+        self.radar.bind("<Configure>",lambda e:self.safe(self.radar_static))
+        self.near=self.make_tree(wrap,height=6)
+
+    def build_topo(self,f):
+        head=tk.Frame(f,bg=COL["bg"]); head.pack(fill="x",padx=10,pady=(10,0))
+        tk.Label(head,text="RELAY WALK",bg=COL["bg"],fg=COL["g"],font=FONT_H).pack(side="left")
+        tk.Label(head,text="wheel = zoom · drag = pan · click = select",
+                 bg=COL["bg"],fg=COL["dim"],font=FONT).pack(side="left",padx=8)
+        tk.Button(head,text="FIT",command=self.topo_fit,bg=COL["panel2"],fg=COL["g"],
+                  relief="flat",font=("DejaVu Sans",7,"bold")).pack(side="right",padx=(0,10))
+        tk.Label(head,text="DEPTH",bg=COL["bg"],fg=COL["dim"],font=FONT).pack(side="right",padx=(0,4))
+        self.depth_var=tk.IntVar(value=self.cfg["max_depth"])
+        tk.Spinbox(head,from_=1,to=6,textvariable=self.depth_var,width=3,command=self.set_depth,
+                   bg=COL["panel2"],fg=COL["g"],relief="flat",font=FONT).pack(side="right",padx=(0,10))
+        self.topo=tk.Canvas(f,bg="#000000",highlightthickness=1,highlightbackground=COL["line"])
+        self.topo.pack(fill="both",expand=True,padx=10,pady=(10,4))
+        self.topo.bind("<Configure>",lambda e:self.safe(self.redraw_topo))
+        self.topo.bind("<ButtonPress-1>",self.topo_press)
+        self.topo.bind("<B1-Motion>",self.topo_drag)
+        self.topo.bind("<ButtonRelease-1>",self.topo_release)
+        self.topo.bind("<MouseWheel>",lambda e:self.topo_zoom(e,1 if e.delta>0 else -1))
+        self.topo.bind("<Button-4>",lambda e:self.topo_zoom(e,1))
+        self.topo.bind("<Button-5>",lambda e:self.topo_zoom(e,-1))
+        leg=tk.Frame(f,bg=COL["bg"]); leg.pack(fill="x",padx=12,pady=(0,8))
+        for txt,colr in (("bluetooth","#4da3ff"),("wifi","#ffffff"),("wired","#8f8f8f")):
+            tk.Frame(leg,bg=colr,height=2,width=22).pack(side="left",padx=(0,4),pady=6)
+            tk.Label(leg,text=txt,bg=COL["bg"],fg=COL["dim"],font=FONT_XS).pack(side="left",padx=(0,12))
+
+    def build_ents(self,f):
+        head=tk.Frame(f,bg=COL["bg"]); head.pack(fill="x",padx=10,pady=(10,0))
+        tk.Label(head,text="ENTITIES",bg=COL["bg"],fg=COL["g"],font=FONT_H).pack(side="left")
+        self.fvar=tk.StringVar()
+        e=tk.Entry(head,textvariable=self.fvar,bg=COL["panel2"],fg=COL["txt"],relief="flat",
+                   insertbackground=COL["g"],font=FONT,width=26)
+        e.pack(side="right",padx=4); e.bind("<KeyRelease>",lambda ev:self.safe(self.redraw_tables))
+        tk.Label(head,text="filter",bg=COL["bg"],fg=COL["dim"],font=FONT).pack(side="right")
+        self.ent_tree=self.make_tree(f,height=30)
+        self.ent_tree.pack(fill="both",expand=True,padx=10,pady=10)
+
+    def build_trace(self,f):
+        tk.Label(f,text="HOP TRACE",bg=COL["bg"],fg=COL["g"],font=FONT_H).pack(anchor="w",padx=10,pady=(10,2))
+        self.trace_txt=tk.Text(f,bg="#000000",fg=COL["txt"],font=FONT,relief="flat",
+                               highlightthickness=1,highlightbackground=COL["line"],wrap="word")
+        self.trace_txt.pack(fill="both",expand=True,padx=10,pady=(0,10))
+
+    def build_asks(self,f):
+        head=tk.Frame(f,bg=COL["bg"]); head.pack(fill="x",padx=10,pady=(10,2))
+        tk.Label(head,text="ASK LOG",bg=COL["bg"],fg=COL["g"],font=FONT_H).pack(side="left")
+        tk.Label(head,text='each device is asked "what is near you?" in its own MAC',
+                 bg=COL["bg"],fg=COL["dim"],font=FONT).pack(side="left",padx=8)
+        self.ask_txt=tk.Text(f,bg="#000000",fg=COL["txt"],font=FONT,relief="flat",
+                             highlightthickness=1,highlightbackground=COL["line"],wrap="word")
+        self.ask_txt.pack(fill="both",expand=True,padx=10,pady=(0,10))
+        for st,c in ASK_STATE.items(): self.ask_txt.tag_configure(st,foreground=c)
+        self.ask_txt.tag_configure("ts",foreground=COL["dim"])
+
+    def build_log(self,f):
+        tk.Label(f,text="TIMELINE",bg=COL["bg"],fg=COL["g"],font=FONT_H).pack(anchor="w",padx=10,pady=(10,2))
+        self.log_txt=tk.Text(f,bg="#000000",fg=COL["txt"],font=FONT,relief="flat",
+                             highlightthickness=1,highlightbackground=COL["line"])
+        self.log_txt.pack(fill="both",expand=True,padx=10,pady=(0,10))
+        for t in (HIGH,UNK,MED,LOW): self.log_txt.tag_configure(t,foreground=TIER_COL[t])
+        self.log_txt.tag_configure("ts",foreground=COL["dim"])
+
+    def build_cfg(self,f):
+        box=tk.Frame(f,bg=COL["bg"]); box.pack(fill="both",expand=True,padx=14,pady=14)
+        tk.Label(box,text="SETTINGS",bg=COL["bg"],fg=COL["g"],font=FONT_H).grid(row=0,column=0,sticky="w",pady=(0,8))
+        r=1
+        def row(label,widget):
+            nonlocal r
+            tk.Label(box,text=label,bg=COL["bg"],fg=COL["txt"],font=FONT).grid(row=r,column=0,sticky="w",pady=5)
+            widget.grid(row=r,column=1,sticky="w",padx=10); r+=1
+        self.hw_lbl=tk.Label(box,text="",bg=COL["bg"],fg=COL["cyan"],font=FONT,justify="left",anchor="w")
+        self.hw_lbl.grid(row=r,column=0,columnspan=2,sticky="w",pady=(0,10)); r+=1
+        self.c_dwell=tk.IntVar(value=self.cfg["dwell"])
+        row("Dwell per channel (ms)",tk.Spinbox(box,from_=40,to=2000,increment=10,textvariable=self.c_dwell,
+            width=8,bg=COL["panel2"],fg=COL["g"],relief="flat",font=FONT))
+        self.c_chans=tk.StringVar(value=",".join(map(str,self.cfg["channels"])))
+        row("Channel set (blank = all)",tk.Entry(box,textvariable=self.c_chans,width=34,bg=COL["panel2"],
+            fg=COL["g"],relief="flat",font=FONT,insertbackground=COL["g"]))
+        self.c_cd=tk.IntVar(value=self.cfg["ask_cooldown"])
+        row("Re-ask cooldown (s)",tk.Spinbox(box,from_=5,to=180,increment=5,textvariable=self.c_cd,
+            width=8,bg=COL["panel2"],fg=COL["g"],relief="flat",font=FONT))
+        self.c_fps=tk.IntVar(value=self.cfg["fps"])
+        row("Render FPS",tk.Spinbox(box,from_=30,to=240,increment=30,textvariable=self.c_fps,
+            width=8,bg=COL["panel2"],fg=COL["g"],relief="flat",font=FONT))
+        self.c_eth=tk.StringVar(value=self.cfg["eth_iface"])
+        row("Ethernet interface",tk.Entry(box,textvariable=self.c_eth,width=12,bg=COL["panel2"],
+            fg=COL["g"],relief="flat",font=FONT,insertbackground=COL["g"]))
+        self.c_eint=tk.IntVar(value=self.cfg["eth_interval"])
+        row("Ethernet re-probe (s)",tk.Spinbox(box,from_=30,to=600,increment=15,textvariable=self.c_eint,
+            width=8,bg=COL["panel2"],fg=COL["g"],relief="flat",font=FONT))
+        self.c_ble=tk.StringVar(value=self.cfg["ble"])
+        row("BT adapter (hciN)",tk.Entry(box,textvariable=self.c_ble,width=10,bg=COL["panel2"],
+            fg=COL["g"],relief="flat",font=FONT,insertbackground=COL["g"]))
+        self.c_fire=tk.BooleanVar(value=self.cfg["fire_high"])
+        row("Fire & EMS count as HIGH",tk.Checkbutton(box,variable=self.c_fire,bg=COL["bg"],
+            activebackground=COL["bg"],selectcolor=COL["panel2"],fg=COL["g"]))
+        tk.Button(box,text="APPLY",command=self.apply_cfg,bg=COL["g"],fg=COL["bg"],
+                  relief="flat",font=FONT_B,width=12).grid(row=r,column=0,sticky="w",pady=14)
+        tk.Button(box,text="REBUILD SIDECAR",command=self.rebuild,bg=COL["panel2"],fg=COL["g"],
+                  relief="flat",font=FONT_B).grid(row=r,column=1,sticky="w")
+
+    def make_tree(self,parent,height=10):
+        cols=("tier","name","sig","rssi","dist","hop","asks","labels")
+        t=ttk.Treeview(parent,columns=cols,show="headings",height=height,selectmode="browse")
+        st=ttk.Style(); st.theme_use("clam")
+        st.configure("Treeview",background="#000000",fieldbackground="#000000",
+                     foreground=COL["txt"],font=FONT,rowheight=20,borderwidth=0)
+        st.configure("Treeview.Heading",background=COL["panel2"],foreground=COL["dim"],
+                     font=("DejaVu Sans",8,"bold"),relief="flat")
+        st.map("Treeview",background=[("selected",COL["g2"])],foreground=[("selected",COL["white"])])
+        for c,txt,w,anch in (("tier","!",34,"center"),("name","CONTACT",280,"w"),("sig","SIG",58,"w"),
+                             ("rssi","RSSI",56,"e"),("dist","DIST",62,"e"),("hop","HOP",42,"center"),
+                             ("asks","ASK",44,"center"),("labels","TAGS",220,"w")):
+            t.heading(c,text=txt); t.column(c,width=w,anchor=anch,stretch=(c in ("name","labels")))
+        for tier in (HIGH,UNK,MED,LOW): t.tag_configure(tier,foreground=TIER_COL[tier])
+        t.tag_configure("follow",background="#160c0e")
+        t.bind("<<TreeviewSelect>>",self.on_select)
+        return t
+
+    def build_inspector(self,parent):
+        tk.Label(parent,text="INSPECTOR",bg=COL["panel"],fg=COL["dim"],font=FONT).pack(anchor="w",padx=12,pady=(12,0))
+        self.i_name=tk.Label(parent,text="—",bg=COL["panel"],fg=COL["g"],font=FONT_B,
+                             wraplength=290,justify="left",anchor="w"); self.i_name.pack(fill="x",padx=12,pady=(4,0))
+        self.i_tags=tk.Label(parent,text="",bg=COL["panel"],fg=COL["dim"],font=("DejaVu Sans",8),
+                             wraplength=290,justify="left",anchor="w"); self.i_tags.pack(fill="x",padx=12)
+        self.i_tier=tk.Label(parent,text="",bg=COL["panel"],fg=COL["dim"],font=FONT_B); self.i_tier.pack(anchor="w",padx=12,pady=4)
+        self.i_body=tk.Frame(parent,bg=COL["panel"]); self.i_body.pack(fill="x",padx=12)
+        self.i_fields={}
+        for k in ("mac","ip","vendor","model","rssi","distance","hop","asks","consent","first","last","hits","trend"):
+            rowf=tk.Frame(self.i_body,bg=COL["panel"]); rowf.pack(fill="x",pady=1)
+            tk.Label(rowf,text=k.upper(),bg=COL["panel"],fg=COL["dim"],font=FONT_XS,width=9,anchor="w").pack(side="left")
+            v=tk.Label(rowf,text="—",bg=COL["panel"],fg=COL["txt"],font=FONT,anchor="w"); v.pack(side="left")
+            self.i_fields[k]=v
+        btns=tk.Frame(parent,bg=COL["panel"]); btns.pack(fill="x",padx=12,pady=8)
+        for txt,cmd in (("MUTE",self.do_mute),("TRACK",self.do_track),("EXPORT",self.export)):
+            tk.Button(btns,text=txt,command=cmd,bg=COL["panel2"],fg=COL["g"],relief="flat",
+                      font=("DejaVu Sans",7,"bold"),width=7).pack(side="left",padx=(0,4))
+        tk.Frame(parent,bg=COL["line"],height=1).pack(fill="x",padx=12,pady=6)
+        tk.Label(parent,text="ALERT FEED",bg=COL["panel"],fg=COL["dim"],font=FONT).pack(anchor="w",padx=12)
+        self.feed=tk.Frame(parent,bg=COL["panel"]); self.feed.pack(fill="both",expand=True,padx=8,pady=4)
+        self.feed_rows=[]
+        for _ in range(16):
+            l=tk.Label(self.feed,text="",bg=COL["panel"],fg=COL["dim"],font=("DejaVu Sans",8),
+                       anchor="w",justify="left",wraplength=310)
+            l.pack(fill="x"); self.feed_rows.append(l)
+
+    def safe(self,fn,*a):
+        try: fn(*a)
+        except Exception:
+            logerr(getattr(fn,"__name__","?")); self.say("ui error (errors.log)",COL["orange"])
+
+    def say(self,msg,col=None):
+        self.msg=msg; self.msg_col=col or COL["cyan"]; self.msg_t=now()
+        try: self.msg_lbl.config(text=msg[:60],fg=self.msg_col)
+        except Exception: pass
+
+    def _avail(self,k):
+        if k=="bt": return bool(self.bt)
+        if k=="wifi": return bool(self.wifi)
+        if k=="eth": return bool(self.eth)
+        return sum(bool(x) for x in (self.wifi,self.bt,self.eth))>=2
+
+    def scan_hw(self):
+        self.wifi=list_wifi(); self.bt=list_bt(); self.eth=list_eth()
+        self.combo["values"]=[f"{n}  [{t}]" for n,t in self.wifi]
+        mon=[n for n,t in self.wifi if t=="monitor"]
+        cur=self.iface_var.get()
+        if mon and (not cur or "[" not in cur): self.iface_var.set(f"{mon[0]}  [monitor]")
+        elif self.wifi and not cur:
+            n,t=self.wifi[0]; self.iface_var.set(f"{n}  [{t}]")
+        if not self.cfg["eth_iface"] and self.eth: self.cfg["eth_iface"]=self.eth[0]
+        blocked=bt_blocked()
+        if blocked and os.geteuid()==0:
+            _run(["rfkill","unblock","bluetooth"],4); blocked=bt_blocked()
+        wt=", ".join(f"{n}({t})" for n,t in self.wifi) or "none"
+        btl=", ".join(n for n,_ in self.bt) or "none"
+        et=", ".join(self.eth) or "none"
+        self.rail_hw.config(text=f"wifi: {wt}\neth: {et}\nbt: {btl}"+("\nbt rfkill BLOCKED" if blocked else ""))
+        if hasattr(self,"hw_lbl"):
+            self.hw_lbl.config(text=f"wifi adapters: {wt}\nethernet: {et}\nbluetooth adapters: {btl}\n"
+                                    f"bands: 2.4 GHz 1-14 + 5 GHz\n"
+                                    f"{'rfkill is blocking bluetooth' if blocked else ''}")
+        self.set_mode(self.mode_var.get())
+
+    def set_mode(self,k):
+        if not self._avail(k):
+            for cand in ("eth","wifi","bt","all"):
+                if self._avail(cand): k=cand; break
+            else: k="wifi"
+        self.mode_var.set(k); self.cfg["mode"]=k; save_cfg(self.cfg)
+        for kk,b in self.seg.items():
+            avail=self._avail(kk)
+            b.config(state="normal" if avail else "disabled",
+                     bg=COL["g"] if kk==k else COL["panel2"],
+                     fg=(COL["bg"] if kk==k else (COL["dim"] if avail else "#2b2b2b")))
+        self.combo.config(state="readonly" if k in ("wifi","all") else "disabled")
+
+    def boot(self):
+        if self.forced_demo or not (self.wifi or self.bt or self.eth):
+            self.demo=True; self.log(MED,"no hardware detected - demo mode"); self.start(); return
+        if sum(bool(x) for x in (self.wifi,self.bt,self.eth))>=2: self.set_mode("all")
+        elif self.eth: self.set_mode("eth")
+        elif self.wifi: self.set_mode("wifi")
+        else: self.set_mode("bt")
+        self.start()
+
+    def cur_iface(self): return self.iface_var.get().split("  [")[0].strip()
+    def cur_eth(self): return self.cfg["eth_iface"] or (self.eth[0] if self.eth else "")
+    def toggle(self): self.stop_scan() if self.running else self.start()
+
+    def start(self):
+        if self.running: return
+        self.running=True
+        self.btn.config(text="STOP",bg=COL["red"],activebackground=COL["red"])
+        self.dot.config(fg=COL["red"]); self.state_lbl.config(text="SCANNING",fg=COL["red"])
+        self.stop.clear()
+        threading.Thread(target=self._prepare,args=(self.mode_var.get(),),daemon=True).start()
+
+    def _prepare(self,mode):
+        if self.demo or self.forced_demo:
+            self.emit("go",dict(srcs=("demo",),iface="",eth="",wifi=""),None); return
+        want=WANT.get(mode,(mode,))
+        ok=[]; iface=""; eth=""; wifi_kind=""
+        if "eth" in want:
+            eth=self.cur_eth()
+            try:
+                validate_iface(eth)
+                gw=gateway_of(eth)
+                if not gw: raise CapError(f"no default gateway on {eth}")
+                ok.append("eth"); self.emit("log",UNK,f"eth armed: {eth} via {gw}")
+            except CapError as ex: self.emit("log",MED,f"eth skipped: {ex}")
+        if "wifi" in want:
+            try:
+                cand=self.cur_iface(); validate_iface(cand)
+                kinds=dict(list_wifi())
+                if kinds.get(cand)=="monitor":
+                    iface=cand; wifi_kind="monitor"
+                else:
+                    try:
+                        iface=create_monitor(cand); wifi_kind="monitor"
+                        self.iface_var.set(f"{iface}  [monitor]")
+                        self.emit("log",UNK,f"monitor interface up: {iface}")
+                    except CapError as ex:
+                        iface=cand; wifi_kind="managed"
+                        self.emit("log",MED,f"monitor unavailable - managed fallback")
+                ok.append("wifi")
+            except CapError as ex: self.emit("log",MED,f"wifi skipped: {ex}")
+        if "bt" in want:
+            if self.bt: ok.append("bt")
+            else: self.emit("log",MED,"bt skipped: no adapter")
+        if not self.running: return
+        if not ok:
+            self.emit("log",HIGH,"no usable source"); self.emit("prep_fail",None,None); return
+        self.emit("go",dict(srcs=tuple(ok),iface=iface,eth=eth,wifi=wifi_kind),None)
+
+    def _spawn(self,spec):
+        srcs=spec["srcs"]; self.threads=[]; self.armed=srcs; emit=self.emit
+        if srcs==("demo",):
+            self.demo=True
+            self.threads.append(threading.Thread(target=Demo(self.store,self.cls,emit).run,args=(self.stop,),daemon=True))
+        else:
+            self.demo=False
+            ethp=None; inj=None
+            if "eth" in srcs:
+                ethp=EthProbe(spec["eth"],self.store,self.cfg,self.cls,emit)
+                self.threads.append(threading.Thread(target=ethp.run,args=(self.stop,),daemon=True))
+            if "wifi" in srcs:
+                if spec["wifi"]=="monitor":
+                    inj=Injector(spec["iface"])
+                    side=None if os.environ.get("WARDEN_NO_SIDECAR") else build_sidecar()
+                    cap=(RustPump(side,spec["iface"],self.cfg,self.store,self.cls,emit) if side
+                         else PyCapture(spec["iface"],self.store,self.cfg,self.cls,emit))
+                    self.threads.append(threading.Thread(target=cap.run,args=(self.stop,),daemon=True))
+                else:
+                    self.threads.append(threading.Thread(
+                        target=ManagedScan(spec["iface"],self.store,self.cfg,self.cls,emit).run,args=(self.stop,),daemon=True))
+            blep=None
+            if "bt" in srcs:
+                dev=self.cfg["ble"] or (self.bt[0][0] if self.bt else "")
+                if dev:
+                    blep=Ble(dev,self.store,self.cls,emit)
+                    self.threads.append(threading.Thread(target=blep.run,args=(self.stop,),daemon=True))
+            self.have_inj=bool(inj)
+            if ethp or inj or blep:
+                self.threads.append(threading.Thread(
+                    target=Walker(self.store,self.cfg,inj,ethp,blep,emit).run,args=(self.stop,),daemon=True))
+        self.active=len(self.threads)
+        for t in self.threads: t.start()
+        label=",".join(self.armed)
+        self.armed_lbl.config(text="armed: "+label,fg=COL["cyan"])
+        self.log(UNK,"armed: "+label)
+        self.say("armed: "+label)
+
+    def stop_scan(self):
+        self.stop.set(); self.running=False; self.active=0; self.armed=()
+        self.btn.config(text="START",bg=COL["g"],activebackground=COL["white"])
+        self.dot.config(fg=COL["dim"]); self.state_lbl.config(text="IDLE",fg=COL["dim"])
+        self.armed_lbl.config(text="")
+
+    def emit(self,kind,a,b): self.q.put((kind,a,b))
+
+    def drain(self):
+        try:
+            while True:
+                kind,a,b=self.q.get_nowait()
+                if kind=="log": self.log(a,b)
+                elif kind=="go": self._spawn(a)
+                elif kind=="dead" and self.running:
+                    self.active=max(0,self.active-1)
+                    self.log(MED,f"{a or 'source'} ended ({self.active} left)")
+                    self.say(f"{a or 'source'} ended",COL["orange"])
+                    if self.active<=0: self._fallback()
+                elif kind=="prep_fail" and self.running: self._fallback()
+        except queue.Empty: pass
+        except Exception: logerr("drain")
+        self.root.after(100,self.drain)
+
+    def _fallback(self):
+        self.stop_scan()
+        alt=[s for s in ("eth","wifi","bt") if self._avail(s)]
+        if alt:
+            self.set_mode(alt[0]); self.log(MED,f"retrying {alt[0].upper()}-only")
+            self.root.after(250,self.start)
+        else:
+            self.demo=True; self.log(MED,"demo fallback"); self.root.after(250,self.start)
+
+    def animate(self):
+        t=time.perf_counter(); dt=min(0.25,t-self._last); self._last=t
+        try:
+            if self.running and self.page=="sweep":
+                self.frame+=1
+                self.angle=(self.angle + SPIN_DPS*dt) % 360.0
+                self.paint_sweep()
+                if self.frame%4==0: self.paint_blips()
+            elif self.running and self.page=="topo" and self.frame%8==0:
+                self.frame+=1; self.redraw_topo()
+            else:
+                self.frame+=1
+        except Exception: logerr("animate")
+        try: ms=max(4,int(1000/max(30,min(240,self.cfg.get("fps",120)))))
+        except Exception: ms=8
+        self.root.after(ms,self.animate)
+
+    def data_tick(self):
+        try:
+            if self.running:
+                self.ticks+=1
+                self.clock.config(text=time.strftime("%H:%M:%S"))
+                if self.ticks%3==0:
+                    self.redraw_tables(); self.redraw_feed(); self.redraw_stats()
+                    if self.page=="trace": self.redraw_trace()
+                    if self.page=="asks": self.redraw_asks()
+                    if self.page=="log": self.redraw_log()
+            if self.msg and now()-self.msg_t>8:
+                self.msg=""; self.msg_lbl.config(text="")
+        except Exception: logerr("data_tick")
+        self.root.after(250,self.data_tick)
+
+    # ---------- radar
+    def radar_static(self):
+        cv=self.radar; w=cv.winfo_width(); h=cv.winfo_height()
+        if w<40 or h<40: return
+        cv.delete("static"); cv.delete("dyn"); cv.delete("sweep"); cv.delete("blip")
+        cx,cy=w//2,h//2; rad=max(24,min(h//2-10,w//2-10))
+        self._rad=(cx,cy,rad)
+        for frac in (0.34,0.67,1.0):
+            r=rad*frac; cv.create_oval(cx-r,cy-r,cx+r,cy+r,outline=COL["line"],dash=(2,5),tags="static")
+        for a in range(0,360,30):
+            cv.create_line(cx,cy,cx+math.sin(math.radians(a))*rad,cy-math.cos(math.radians(a))*rad,
+                           fill=COL["line"],tags="static")
+        cv.create_oval(cx-3,cy-3,cx+3,cy+3,fill=COL["g"],outline="",tags="static")
+        cv.create_text(cx,cy+15,text="YOU",fill=COL["dim"],font=FONT_XS,tags="static")
+        cv.create_text(10,10,text="RADAR · BEARING INFERRED",fill=COL["dim"],font=FONT_XS,
+                       anchor="nw",tags="static")
+        self.paint_sweep(); self.paint_blips()
+
+    def paint_sweep(self):
+        cv=self.radar
+        if not hasattr(self,"_rad"): return
+        cx,cy,rad=self._rad
+        cv.delete("sweep")
+        cv.create_line(cx,cy,cx+math.sin(math.radians(self.angle))*rad,
+                       cy-math.cos(math.radians(self.angle))*rad,fill=COL["g2"],tags="sweep")
+
+    def paint_blips(self):
+        cv=self.radar
+        if not hasattr(self,"_rad"): return
+        cx,cy,rad=self._rad
+        cv.delete("blip")
+        rows=self.rows()
+        if not rows:
+            cv.create_text(cx,cy+rad-14,text="scanning — awaiting contacts" if self.running
+                           else "no contacts — press START",fill=COL["dim"],font=FONT_XS,tags="blip")
+        for e in rows[:110]:
+            a=math.radians(e.bearing)
+            rr=rad*0.16 if e.src=="eth" else clamp(math.log10(max(e.dist,1)+1)/2.7*rad,3,rad)
+            x=cx+math.sin(a)*rr; y=cy-math.cos(a)*rr
+            col=TIER_COL[e.tier]; sz=4 if e.tier==HIGH else 3
+            if e.src=="eth":
+                cv.create_rectangle(x-sz,y-sz,x+sz,y+sz,fill=col,outline="",tags=("blip",e.mac))
+            elif e.src in ("ble","bt"):
+                cv.create_oval(x-sz,y-sz,x+sz,y+sz,fill=col,outline=COL["bt"],tags=("blip",e.mac))
+            else:
+                cv.create_oval(x-sz,y-sz,x+sz,y+sz,fill=col,outline="",tags=("blip",e.mac))
+            if e.tier==HIGH and (e.src=="eth" or e.dist<30):
+                cv.create_text(x+8,y-6,text=f"{e.name[:14]} {e.dist_txt}",fill=col,
+                               font=FONT_XS,anchor="w",tags="blip")
+
+    # ---------- topology transform
+    def topo_fit(self):
+        self.tpx=self.tpy=0.0; self.tscale=1.0; self.redraw_topo()
+
+    def topo_press(self,ev):
+        self._drag=(ev.x,ev.y,self.tpx,self.tpy); self._moved=0
+
+    def topo_drag(self,ev):
+        if not self._drag: return
+        x0,y0,px,py=self._drag
+        self._moved=max(self._moved,abs(ev.x-x0)+abs(ev.y-y0))
+        self.tpx=px+(ev.x-x0); self.tpy=py+(ev.y-y0)
+        self.redraw_topo()
+
+    def topo_release(self,ev):
+        if self._drag and getattr(self,"_moved",0)<5: self.pick_topo(ev)
+        self._drag=None
+
+    def topo_zoom(self,ev,f):
+        cv=self.topo; w=cv.winfo_width(); h=cv.winfo_height()
+        if w<40: return
+        cx,cy=w//2,h//2
+        old=self.tscale; new=clamp(old*(1.18 if f>0 else 1/1.18),0.2,4.0)
+        wx=(ev.x-cx-self.tpx)/old; wy=(ev.y-cy-self.tpy)/old
+        self.tscale=new
+        self.tpx=ev.x-cx-wx*new; self.tpy=ev.y-cy-wy*new
+        self.redraw_topo()
+
+    def redraw_topo(self):
+        cv=self.topo; w=cv.winfo_width(); h=cv.winfo_height()
+        if w<80 or h<80: return
+        cv.delete("all")
+        cx,cy=w//2,h//2; s=self.tscale
+        def to(wx,wy): return cx+self.tpx+wx*s, cy+self.tpy+wy*s
+        step=max(150,190*s)
+        cv.create_text(10,10,text=f"DEPTH 0-{self.cfg['max_depth']} · {self.store.hops} probes · "
+                                  f"zoom {s:.2f}x",fill=COL["dim"],font=FONT_XS,anchor="nw")
+        rows=self.rows(); lanes=defaultdict(list); pos={}
+        for e in rows: lanes[min(e.depth,self.cfg["max_depth"])].append(e)
+        for d,items in lanes.items():
+            for i,e in enumerate(sorted(items,key=lambda z:-z.rssi)[:14]):
+                wy=(i-(len(items)-1)/2)*max(30,46*s)
+                pos[e.mac]=(d*step,wy)
+        ox,oy=to(0,0)
+        cv.create_oval(ox-7,oy-7,ox+7,oy+7,outline=COL["g"],fill=COL["g"])
+        cv.create_text(ox,oy+18,text="YOU",fill=COL["dim"],font=FONT_XS)
+        for e in rows:
+            if e.mac not in pos: continue
+            wx,wy=pos[e.mac]
+            if e.parent in pos:
+                p=pos[e.parent]
+            else:
+                p=(0,0)
+            x1,y1=to(*p); x2,y2=to(wx,wy)
+            cv.create_line(x1,y1,x2,y2,fill=edge_col(e),width=1,
+                           dash=() if e.parent in pos else (3,4))
+        for e in rows:
+            if e.mac not in pos: continue
+            x,y=to(*pos[e.mac]); col=TIER_COL[e.tier]
+            cv.create_oval(x-5,y-5,x+5,y+5,fill=col,outline=edge_col(e),tags=("node",e.mac))
+            if s>0.55:
+                anchor="w" if pos[e.mac][0]>=0 else "e"
+                dx=10 if anchor=="w" else -10
+                cv.create_text(x+dx,y,text=e.name[:22],fill=col,font=FONT_XS,anchor=anchor)
+                cv.create_text(x+dx,y+9,text=CONSENT.get(e.consent,"-"),fill=COL["dim"],
+                               font=("DejaVu Sans",6),anchor=anchor)
+
+    def rows(self):
+        live=list(self.store.live())
+        if self.filter:
+            f=self.filter.lower()
+            live=[e for e in live if f in e.name.lower() or f in e.mac or f in e.ip
+                  or any(f in l.lower() for l in e.labels)]
+        live.sort(key=lambda e:(TIER_ORDER[e.tier],-e.rssi))
+        return live
+
+    def go(self,key):
+        self.page=key; self.frames[key].lift()
+        for k,b in self.nav.items():
+            b.config(fg=COL["g"] if k==key else COL["dim"], bg=COL["g2"] if k==key else COL["panel"])
+        self.redraw()
+
+    def redraw(self):
+        if self.page=="sweep": self.radar_static()
+        if self.page=="topo": self.redraw_topo()
+        self.redraw_tables(); self.redraw_feed(); self.redraw_stats()
+        if self.page=="trace": self.redraw_trace()
+        if self.page=="asks": self.redraw_asks()
+        if self.page=="log": self.redraw_log()
+
+    def redraw_stats(self):
+        c=self.store.counts()
+        for t in (HIGH,UNK,MED,LOW): self.chips[t].config(text=f"{TIER_MARK[t].strip() or '·'} {t} {c[t]}")
+        gw=[e for e in self.store.live() if "GATEWAY" in e.labels]
+        self.rail_stats.config(text=f"contacts {len(self.store.ents)}\nnew {self.store.new}\n"
+                                    f"dupes {self.store.dupes}\nasks {self.store.nasks} / hops {self.store.hops}\n"
+                                    f"gateway {gw[0].ip if gw else '-'}\n"
+                                    f"depth {self.cfg['max_depth']}\n"
+                                    f"fps {self.cfg.get('fps',120)}")
+
+    def fill_tree(self,tree,rows,limit):
+        want={e.mac for e in rows[:limit]}
+        have=set(tree.get_children())
+        for iid in have-want: tree.delete(iid)
+        for e in rows[:limit]:
+            vals=(TIER_MARK[e.tier].strip() or "·",e.name,f" {sig_bars(e.rssi)} ",f"{e.rssi:.0f}",
+                  e.dist_txt,f"{e.depth}",str(e.asks),", ".join(e.labels[:4]))
+            if e.mac in have: tree.item(e.mac,values=vals,tags=(e.tier,"follow" if e.closing else ""))
+            else: tree.insert("","end",iid=e.mac,values=vals,tags=(e.tier,"follow" if e.closing else ""))
+
+    def redraw_tables(self):
+        if hasattr(self,"fvar"): self.filter=self.fvar.get()
+        rows=self.rows()
+        self.fill_tree(self.near,rows,12); self.fill_tree(self.ent_tree,rows,200)
+
+    def redraw_trace(self):
+        self.trace_txt.delete("1.0","end")
+        e=self.store.ents.get(self.sel) if self.sel else None
+        if not e:
+            rows=self.rows(); e=rows[0] if rows else None
+        if not e: self.trace_txt.insert("end","no target selected"); return
+        chain=[]; cur=e; guard=0
+        while cur and guard<12: chain.append(cur); cur=self.store.ents.get(cur.parent); guard+=1
+        chain.reverse()
+        self.trace_txt.insert("end",f"TARGET {e.mac} {e.ip}  {e.name}\n{'-'*52}\n")
+        for n in chain:
+            self.trace_txt.insert("end",f"hop {n.depth}  {n.mac} {n.ip}  {n.name[:24]}  "
+                                        f"asked {n.asks}x  {CONSENT.get(n.consent,n.consent)}\n",n.tier)
+        self.trace_txt.insert("end",f"\n{'-'*52}\nunreached / held:\n")
+        for n in self.rows():
+            if n.depth>=self.cfg["max_depth"]:
+                self.trace_txt.insert("end",f"-- {n.mac} {n.ip}  {n.name[:22]}\n",n.tier)
+
+    def redraw_asks(self):
+        self.ask_txt.delete("1.0","end")
+        self.ask_txt.insert("end",
+            "How the walk works:\n"
+            "  WARDEN borrows a device's MAC and sends a probe request in its name.\n"
+            "  Anything that answers is something in THAT device's range, not yours.\n"
+            "  Answered devices get promoted one hop deeper and are asked again later.\n"
+            "  Wired hosts are asked for open ports and page titles instead.\n"
+            f"  Method: {'SA-spoof + service probe' if getattr(self,'have_inj',False) else 'service probe only (sudo for real hops)'}\n"
+            f"  Cooldown {self.cfg['ask_cooldown']}s · max depth {self.cfg['max_depth']}\n"
+            f"{'-'*64}\n", "ts")
+        for t,mac,state,txt in list(self.store.asks)[:200]:
+            self.ask_txt.insert("end",time.strftime("%H:%M:%S ",time.localtime(t)),"ts")
+            self.ask_txt.insert("end",f"[{state}] ",state)
+            self.ask_txt.insert("end",f"{txt}\n")
+
+    def redraw_feed(self):
+        ev=list(self.store.events)[:16]
+        for i,l in enumerate(self.feed_rows):
+            if i<len(ev):
+                t,tier,msg=ev[i]
+                l.config(text=f"{time.strftime('%H:%M:%S',time.localtime(t))} {TIER_MARK[tier]} {msg}"[:54],
+                         fg=TIER_COL[tier])
+            else: l.config(text="")
+
+    def redraw_log(self):
+        self.log_txt.delete("1.0","end")
+        for t,tier,msg in list(self.store.events)[:200]:
+            self.log_txt.insert("end",time.strftime("%H:%M:%S ",time.localtime(t)),"ts")
+            self.log_txt.insert("end",f"{TIER_MARK[tier]} {msg}\n",tier)
+        self.log_txt.see("end")
+
+    def on_select(self,ev=None):
+        sel=(ev.widget if ev else self.ent_tree).selection()
+        if sel: self.sel=sel[0]; self.show_inspector()
+
+    def pick_blip(self,ev):
+        for i in reversed(self.radar.find_overlapping(ev.x-5,ev.y-5,ev.x+5,ev.y+5)):
+            for tag in self.radar.gettags(i):
+                if tag in self.store.ents: self.sel=tag; self.show_inspector(); return
+
+    def pick_topo(self,ev):
+        for i in reversed(self.topo.find_overlapping(ev.x-7,ev.y-7,ev.x+7,ev.y+7)):
+            for tag in self.topo.gettags(i):
+                if tag in self.store.ents: self.sel=tag; self.show_inspector(); return
+
+    def show_inspector(self):
+        e=self.store.ents.get(self.sel)
+        if not e: return
+        self.i_name.config(text=e.name,fg=TIER_COL[e.tier])
+        self.i_tags.config(text=", ".join(e.labels) or "unclassified")
+        self.i_tier.config(text=f" {e.tier} · conf {e.conf:.2f} ", bg=TIER_COL[e.tier], fg=COL["bg"])
+        v,lab=vendor(e.mac)
+        d="wired" if e.src=="eth" else f"{e.dist_txt} ±{unc_of(e.rssi)*100:.0f}%"
+        for k,v2 in dict(mac=e.mac,ip=e.ip or "-",vendor=lab if v else "unknown",
+                         model=e.model or "-",rssi=f"{e.rssi:.0f} dBm",distance=d,
+                         hop=f"{e.depth} / {self.cfg['max_depth']}",asks=f"{e.asks} asked / {e.replied} replied",
+                         consent=CONSENT.get(e.consent,e.consent),
+                         first=time.strftime("%H:%M:%S",time.localtime(e.first)),
+                         last=time.strftime("%H:%M:%S",time.localtime(e.last)),hits=str(e.hits),
+                         trend=f"{e.trend():+.1f} {'^' if e.closing else ''}").items():
+            self.i_fields[k].config(text=v2)
+
+    def log(self,tier,msg): self.store.log(tier,msg)
+
+    def do_mute(self):
+        e=self.store.ents.get(self.sel)
+        if e: e.muted=True; self.say(f"muted {e.mac}"); self.redraw()
+
+    def do_track(self):
+        e=self.store.ents.get(self.sel)
+        if e: e.tracked=not e.tracked; self.say(f"track {e.mac}={e.tracked}")
+
+    def set_depth(self):
+        try: self.cfg["max_depth"]=clamp(int(self.depth_var.get()),1,6)
+        except Exception: pass
+        save_cfg(self.cfg); self.redraw_topo()
+
+    def apply_cfg(self):
+        try:
+            self.cfg["dwell"]=clamp(int(self.c_dwell.get()),40,2000)
+            ch=[int(x) for x in self.c_chans.get().split(",") if x.strip().isdigit()]
+            self.cfg["channels"]=ch or CH_ALL
+            self.cfg["ask_cooldown"]=clamp(int(self.c_cd.get()),5,180)
+            self.cfg["fps"]=clamp(int(self.c_fps.get()),30,240)
+            self.cfg["eth_iface"]=self.c_eth.get().strip()
+            self.cfg["eth_interval"]=clamp(int(self.c_eint.get()),30,600)
+            self.cfg["ble"]=self.c_ble.get().strip()
+            self.cfg["fire_high"]=bool(self.c_fire.get())
+            save_cfg(self.cfg); self.say("settings applied",COL["green"])
+        except Exception as ex: messagebox.showerror("Settings",str(ex),parent=self.root)
+
+    def rebuild(self):
+        try: (STATE/"warden-rs").unlink()
+        except Exception: pass
+        messagebox.showinfo("Sidecar","compiled" if build_sidecar() else "rustc missing or compile failed",parent=self.root)
+
+    def export(self):
+        rows=sorted(self.store.ents.values(),key=lambda e:(TIER_ORDER[e.tier],e.first))
+        path=filedialog.asksaveasfilename(parent=self.root,defaultextension=".json",
+              initialdir=self.cfg.get("export_dir",str(STATE)),initialfile=f"warden-{int(now())}.json",
+              filetypes=[("JSON","*.json"),("CSV","*.csv")])
+        if not path: return
+        keys=("mac","ip","model","ssid","tier","labels","rssi","hits","asks","replied","depth","parent","consent")
+        try:
+            if path.endswith(".csv"):
+                import csv
+                with open(path,"w",newline="") as fh:
+                    w=csv.writer(fh); w.writerow(list(keys))
+                    for e in rows: w.writerow([str(getattr(e,k)).replace(";",",") for k in keys])
+            else:
+                Path(path).write_text(json.dumps({"warden":VERSION,"counts":self.store.counts(),
+                    "entities":[{k:getattr(e,k) for k in keys} for e in rows]},indent=1))
+            self.say(f"exported {Path(path).name}",COL["green"])
+        except Exception as ex: messagebox.showerror("Export",str(ex),parent=self.root)
+
+    def help_dialog(self):
+        messagebox.showinfo("Key map",
+            "1-7  pages\nj/k  move\nM mute\nT track\nE export\nD depth\n+/- dwell\n"
+            "Space start/stop\nCtrl-R restart\n\nTopology: wheel zoom, drag pan, click select",
+            parent=self.root)
+
+    def quit(self):
+        self.stop.set(); self.running=False; save_cfg(self.cfg); self.root.destroy()
+
+def next_sel(app,step):
+    rows=app.rows()
+    if not rows: return None
+    macs=[e.mac for e in rows]
+    if app.sel not in macs: return macs[0]
+    return rows[clamp(macs.index(app.sel)+step,0,len(rows)-1)].mac
+
+def hotkeys(app,ev):
+    if isinstance(ev.widget,(tk.Entry,ttk.Combobox,tk.Spinbox,tk.Text)): return
+    k=ev.keysym.lower()
+    if k in PAGES: app.go(PAGES[k])
+    elif k in ("j","down"): app.sel=next_sel(app,1); app.show_inspector()
+    elif k in ("k","up"): app.sel=next_sel(app,-1); app.show_inspector()
+    elif k=="m": app.do_mute()
+    elif k=="t": app.do_track()
+    elif k=="e": app.export()
+    elif k=="d": app.cfg["max_depth"]=app.cfg["max_depth"]%6+1; app.depth_var.set(app.cfg["max_depth"]); save_cfg(app.cfg)
+    elif k in ("plus","equal"): app.cfg["dwell"]=clamp(app.cfg["dwell"]+10,40,2000)
+    elif k=="minus": app.cfg["dwell"]=clamp(app.cfg["dwell"]-10,40,2000)
+    elif k=="space": app.toggle()
+    elif k=="r" and (ev.state & 0x4): app.stop_scan(); app.start()
+
+_APP=None
+def main():
+    import argparse
+    global _APP
+    ap=argparse.ArgumentParser(); ap.add_argument("--demo",action="store_true")
+    ap.add_argument("--iface",default=""); ap.add_argument("--fps",type=int,default=0)
+    a=ap.parse_args()
+    if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        print("no display"); sys.exit(1)
+    cfg=load_cfg()
+    if a.iface: cfg["iface"]=a.iface
+    if a.fps: cfg["fps"]=clamp(a.fps,30,240)
+    root=tk.Tk()
+    try: root.tk.call("tk","scaling",1.1)
+    except Exception: pass
+    _APP=App(root,cfg,demo=a.demo)
+    root.bind("<Key>",lambda e:hotkeys(_APP,e))
+    root.mainloop()
+
+if __name__=="__main__":
+    main()
