@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# WARDEN 2.7 — counter-surveillance desktop app
+# WARDEN 2.9 — counter-surveillance desktop app
 # sudo -E python3 warden.py     (monitor + raw BT)
 # python3 warden.py             (managed scan, unprivileged)
 # python3 warden.py --demo
@@ -12,8 +12,9 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 
-APP, VERSION = "WARDEN", "2.9.2"
-STATE = Path.home() / ".warden"; STATE.mkdir(exist_ok=True)
+APP, VERSION = "WARDEN", "2.9.5"
+STATE = Path(os.environ.get("WARDEN_STATE") or (Path.home() / ".warden"))
+STATE.mkdir(parents=True, exist_ok=True)
 CONF = STATE / "config.json"
 ERRLOG = STATE / "errors.log"
 
@@ -42,6 +43,19 @@ SPIN_DPS = 55.0   # sweep degrees per second
 CH_24 = list(range(1, 15))
 CH_5 = [36,40,44,48,52,56,60,64,100,104,108,112,116,120,124,128,132,136,140,149,153,157,161,165]
 CH_ALL = CH_24 + CH_5
+
+# wired pressure set: management, storage, camera, IoT, remote-access
+HOST_PORTS = (21,22,23,53,80,139,443,445,554,631,1883,3389,5000,5555,
+              8000,8080,8081,8443,8554,9100,37777)
+# admin surfaces that tend to dump a client table
+CLIENT_PATHS = ("/", "/status", "/info", "/DHCPClientList", "/cgi-bin/status",
+                "/cgi-bin/luci/", "/setup.cgi", "/system_status", "/api/status",
+                "/cgi-bin/DHCPClientList", "/network", "/clients")
+# SNMP tables: ARP/neighbour cache, IPv6 neighbour cache, LLDP and CDP remotes
+ARP_OID = "1.3.6.1.2.1.4.22.1.2"
+ARP6_OID = "1.3.6.1.2.1.4.35.1.4"
+LLDP_OID = "1.0.8802.1.1.2.1.4.1.1.9"
+CDP_OID = "1.3.6.1.4.1.9.9.23.1.2.1.1.6"
 
 BT_MAJOR = {1:"BT-COMPUTER",2:"BT-PHONE",3:"BT-LAN",4:"BT-AUDIO",5:"BT-PERIPH",
             6:"BT-IMAGING",7:"BT-WEARABLE",8:"BT-TOY",9:"BT-HEALTH"}
@@ -126,7 +140,7 @@ PATTERNS = [
 ]
 CONSENT = {"open-ap":"OPEN AP - ASK","wpa2":"WPA2 - ASK ONCE, CACHE 10M",
            "captive":"CAPTIVE PORTAL - SKIP","client":"ASK (SA-SPOOF)",
-           "ble":"PASSIVE","wired":"WIRED - QUERY ROUTER","managed":"MANAGED SCAN"}
+           "ble":"PASSIVE","wired":"WIRED - ASK WHO IT SEES","managed":"MANAGED SCAN"}
 ASK_STATE = {"ASKING":COL["cyan"], "REPLY":COL["green"], "NO REPLY":COL["orange"]}
 
 def now(): return time.time()
@@ -159,6 +173,9 @@ def edge_col(e):
     if e.src in ("ble","bt"): return COL["bt"]
     if e.src=="eth": return "#8f8f8f"
     return "#ffffff"
+def private_ip(a):
+    return bool(re.match(r"^(?:10\.|172\.(?:1[6-9]|2\d|3[01])\.|192\.168\.|"
+                         r"100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)",a))
 
 @dataclass
 class Entity:
@@ -251,6 +268,22 @@ class Store:
             e.closing = e.trend()>3.0 and e.hits>4
             if e.closing: e.bearing=(e.bearing+7)%360
             return e
+    def place(self, mac, depth, parent, **kw):
+        """Create, or re-parent deeper. True only if this deepened the node."""
+        with self.lock:
+            e = self.ents.get(mac)
+            if e is None:
+                e = self.upsert(mac, -42, src="eth", depth=depth, parent=parent, **kw)
+                if e: self.cls.run(e)
+                return e, True
+            if kw.get("ip") and not e.ip: e.ip = kw["ip"]
+            via = e.ble.setdefault("via", [])
+            if parent and parent not in via: via.append(parent)
+            if depth > e.depth and parent:
+                e.depth = depth; e.parent = parent; e.last = now()
+                self.cls.run(e); return e, True
+            return e, False
+
     def live(self):
         with self.lock: return [e for e in self.ents.values() if not e.muted and now()-e.last<120]
     def counts(self):
@@ -283,6 +316,20 @@ class Classifier:
         if e.ble.get("findmy"): s+=55; tags.append("APPLE-FINDMY")
         if e.ble.get("tile"): s+=50; tags.append("TILE")
         if e.ble.get("router"): s+=30; tags.append("GATEWAY")
+        # ---- wired pressure results
+        if e.ble.get("rtsp"): s+=30; tags.append("RTSP-CAM")
+        if e.ble.get("realm"): s+=10; tags.append("AUTH-REALM")
+        if e.ble.get("netbios"): s+=12; tags.append("NETBIOS")
+        if e.ble.get("snmp"): s+=12; tags.append("SNMP")
+        # ---- peer enumeration: a host that names others is a hub
+        if e.ble.get("arp_table"): s+=26; tags.append("ARP-TABLE")
+        if e.ble.get("lldp"): s+=24; tags.append("LLDP-NEIGHBOUR")
+        if e.ble.get("cdp"): s+=20; tags.append("CDP-NEIGHBOUR")
+        if e.ble.get("wsd"): s+=16; tags.append("WS-DISCOVERY")
+        if e.ble.get("mdns"): s+=12; tags.append("MDNS-ADVERT")
+        if e.ble.get("client_list"): s+=26; tags.append("CLIENT-LIST")
+        if e.ble.get("peers"): s+=min(20,int(e.ble["peers"])*3); tags.append(f"NAMES-{e.ble['peers']}")
+        if e.ble.get("via"): s+=8*min(4,len(e.ble["via"])); tags.append(f"VIA-{len(e.ble['via'])}")
         # ---- bluetooth self-report
         if e.ble.get("adapter"):
             s+=10; tags.append("BT-ADAPTER")
@@ -294,6 +341,12 @@ class Classifier:
             s+=10; tags.append("BT-NAMED")
         if e.ble.get("gatt_maker"):
             s+=8; tags.append("BT-MAKER")
+        if e.ble.get("rtt_ms"): s+=4; tags.append("L2-ALIVE")
+        if e.ble.get("rfcomm"): s+=14; tags.append("RFCOMM-OPEN")
+        if e.ble.get("l2cap"): s+=10; tags.append("L2CAP-OPEN")
+        if e.ble.get("gatt_values"): s+=12; tags.append("GATT-READABLE")
+        if e.ble.get("gatt_services"): s+=6; tags.append(f"SVC-{e.ble['gatt_services']}")
+        if e.ble.get("paired"): s+=6; tags.append("PAIRED")
         sdp=e.ble.get("sdp") or []
         if sdp:
             s+=12
@@ -324,7 +377,7 @@ class Classifier:
         if e.src in ("ble","bt"): s+=3
         hard={"FLOCK-ALPR","POLICE","POLICE-MDT","FEDERAL","IMSI-CATCHER","CAMERA-VENDOR",
               "FIXED-CAMERA","APPLE-FINDMY","TILE","FAKE-CELL","CELL-SUSPECT","CAR-KIT",
-              "PAN-HOST","PAN-NAP"}
+              "PAN-HOST","PAN-NAP","RTSP-CAM","ARP-TABLE"}
         if s>=62 or any(any(t.startswith(h) for h in hard) for t in tags): t=HIGH
         elif s>=34: t=MED
         elif s>=14: t=UNK
@@ -511,9 +564,21 @@ class Injector:
             self.sock=None
 
 class EthProbe:
+    """Wired interrogator.  Router first, then every host on the LAN.
+
+    Two verbs, chosen by depth.  A depth-1 host is asked what it exposes
+    (ask_host).  A depth-2 host is asked who it can see (ask_peer): its ARP and
+    IPv6 neighbour cache over SNMP, its LLDP/CDP remotes, its unicast SSDP and
+    WS-Discovery advertisements, its mDNS service set and any client table in its
+    admin pages.  Whatever it names is promoted one hop deeper with that host as
+    parent, so the walk keeps going instead of fanning off the router forever.
+    Silent hosts raise a press counter and get pressed harder and sooner.
+    """
     def __init__(self,iface,store,cfg,cls,emit):
         self.iface,self.store,self.cfg,self.cls,self.emit=iface,store,cfg,cls,emit
         self.gw=""; self.gw_mac=""; self.hosts=set(); self.fp=False; self.round=0
+        self.press=defaultdict(int); self.known_mac={}
+        self.ip_macs={}; self.no_snmp=False; self.ssdp_bound=False
     def run(self,stop):
         try:
             validate_iface(self.iface)
@@ -536,24 +601,35 @@ class EthProbe:
 
     def _add(self,ip,depth,parent,**kw):
         if ip==self._local_ip(): return None
-        mac=neigh_mac(ip,self.iface) or ip_mac(ip)
+        mac=self.known_mac.get(ip) or neigh_mac(ip,self.iface) or ip_mac(ip)
         e=self.store.upsert(mac,-42,src="eth",ip=ip,depth=depth,parent=parent,**kw)
         if e: self.cls.run(e)
         return e
 
+    def mac_for(self, ip):
+        if ip in self.ip_macs: return self.ip_macs[ip]
+        with self.store.lock:
+            for e in self.store.ents.values():
+                if e.ip == ip and e.mac:
+                    self.ip_macs[ip] = e.mac; return e.mac
+        return ""
+
     def query_router(self):
-        self.store.ask(self.gw,"ASKING",f"router {self.gw}: who is on your LAN?")
+        n=self.press[self.gw]
+        self.store.ask(self.gw,"ASKING",f"press router {self.gw}: who is on your LAN? [press {n+1}]")
         r=self._add(self.gw,1,"",ble={"router":True})
         if not r: return
         self.gw_mac=r.mac
         if self.fp and r.model: return
         val=self.ssdp(self.gw) or self.http_fp(self.gw) or self.snmp(self.gw)
         if val:
-            r.model=val[:40]; self.fp=True
-            self.store.ask(self.gw,"REPLY",f"router identified: {r.model}")
+            r.model=val[:40]; self.fp=True; self.press[self.gw]=0
+            self.store.ask(self.gw,"REPLY",f"router forced to identify: {r.model}")
             self.emit("log",MED,f"gateway {self.gw}: {r.model}"); self.cls.run(r)
         else:
-            self.store.ask(self.gw,"NO REPLY","router: SSDP/SNMP closed, no banner")
+            self.press[self.gw]=n+1
+            self.store.ask(self.gw,"NO REPLY",
+                           f"router: SSDP/SNMP/banners closed [press {n+1}]")
 
     def ssdp(self,gw):
         msg=(b"M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\n"
@@ -564,7 +640,7 @@ class EthProbe:
             s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); s.settimeout(1.2)
             try: s.setsockopt(socket.SOL_SOCKET,socket.SO_BINDTODEVICE,self.iface.encode())
             except Exception: pass
-            s.sendto(msg,("239.255.255.250",1900))
+            for _ in range(2): s.sendto(msg,("239.255.255.250",1900))
             end=now()+2.2
             while now()<end:
                 try: data,addr=s.recvfrom(2048)
@@ -574,18 +650,97 @@ class EthProbe:
                 if m: urls.append(m.group(1).decode("utf8","replace"))
             s.close()
         except Exception: pass
-        for url in urls[:2]:
+        for url in urls[:3]:
             try:
                 u=url.split("//",1)[-1]; host,_,rest=u.partition("/")
                 host,_,port=host.partition(":")
                 body=self._http(host,int(port or 80),"/"+rest if rest else "/",12000)
-                for tag in ("friendlyName","modelName","manufacturer"):
+                for tag in ("friendlyName","modelName","manufacturer","modelDescription"):
                     m=re.search(rf"<{tag}>(.*?)</{tag}>",body,re.S|re.I)
                     if m:
                         v=re.sub(r"\s+"," ",m.group(1)).strip()
                         if len(v)>2: return v
             except Exception: continue
         return ""
+
+    def advertise(self):
+        """Multicast all three protocols; attribute every reply by source IP."""
+        out=defaultdict(list)
+        try:
+            s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
+            s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+            try: s.setsockopt(socket.SOL_SOCKET,socket.SO_BINDTODEVICE,self.iface.encode())
+            except Exception: pass
+            s.bind(("",1900)); s.settimeout(0.4); self.ssdp_bound=True
+            msg=(b"M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\n"
+                 b'MAN: "ssdp:discover"\r\nMX: 2\r\nST: ssdp:all\r\n\r\n')
+            for _ in range(2): s.sendto(msg,("239.255.255.250",1900))
+            end=now()+2.2
+            while now()<end:
+                try: data,addr=s.recvfrom(2048)
+                except socket.timeout: continue
+                m=re.search(rb"SERVER:\s*(.+?)\r",data,re.I)
+                if m: out[addr[0]].append("ssdp "+m.group(1).decode("utf8","replace").strip()[:40])
+            s.close()
+        except Exception: self.ssdp_bound=False
+        try:
+            env=('<?xml version="1.0" encoding="utf-8"?>'
+                 '<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" '
+                 'xmlns:a="http://schemas.xmlsoap.org/ws/2004/08/addressing">'
+                 '<s:Header><a:To>urn:schemas-xmlsoap-org:ws:2005:04:discovery</a:To>'
+                 '<a:Action>http://schemas.xmlsoap.org/ws/2005/04/discovery/Probe</a:Action>'
+                 '<a:MessageID>uuid:00000000-0000-0000-0000-000000000000</a:MessageID>'
+                 '</s:Header><s:Body><Probe '
+                 'xmlns="http://schemas.xmlsoap.org/ws/2005/04/discovery"/></s:Body></s:Envelope>')
+            s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
+            try: s.setsockopt(socket.SOL_SOCKET,socket.SO_BINDTODEVICE,self.iface.encode())
+            except Exception: pass
+            s.settimeout(0.4)
+            s.sendto(env.encode(),("239.255.255.250",3702))
+            end=now()+2.0
+            while now()<end:
+                try: data,addr=s.recvfrom(4096)
+                except socket.timeout: continue
+                x=re.search(rb"<[\w:]*XAddrs>(.*?)</",data,re.S)
+                if x: out[addr[0]].append("wsd "+x.group(1).decode("utf8","replace").strip()[:40])
+            s.close()
+        except Exception: pass
+        try:
+            q=b"\x12\x34\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00"
+            for lbl in ("_services","_dns-sd","_udp","local"):
+                q+=bytes([len(lbl)])+lbl.encode()
+            q+=b"\x00\x00\x0c\x80\x01"
+            s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
+            try: s.setsockopt(socket.SOL_SOCKET,socket.SO_BINDTODEVICE,self.iface.encode())
+            except Exception: pass
+            s.settimeout(0.4)
+            s.sendto(q,("224.0.0.251",5353))
+            end=now()+1.8
+            while now()<end:
+                try: data,addr=s.recvfrom(4096)
+                except socket.timeout: continue
+                for svc in self._mdns_labels(data):
+                    if "mdns "+svc not in out[addr[0]]: out[addr[0]].append("mdns "+svc)
+            s.close()
+        except Exception: pass
+        return out
+
+    @staticmethod
+    def _mdns_labels(data):
+        svcs=[]; i=12
+        try:
+            while i<len(data) and data[i] and not data[i]&0xc0: i+=data[i]+1
+            i+=5
+            while i+10<len(data):
+                labels=[]
+                while i<len(data) and data[i] and not data[i]&0xc0:
+                    labels.append(data[i+1:i+1+data[i]].decode("utf8","replace"))
+                    i+=data[i]+1
+                i+=2 if i<len(data) and data[i]&0xc0 else 1
+                i+=10
+                if labels and labels[0].startswith("_"): svcs.append(labels[0])
+        except Exception: pass
+        return svcs[:8]
 
     def _http(self,ip,port,path,maxlen=4000):
         try:
@@ -601,28 +756,43 @@ class EthProbe:
                 return buf.decode("utf8","replace")
         except Exception: return ""
 
+    def _rtsp(self,ip,port=554):
+        """RTSP OPTIONS: the pressure probe that makes cameras answer."""
+        try:
+            with socket.create_connection((ip,port),1.4) as c:
+                c.settimeout(1.6)
+                c.sendall((f"OPTIONS rtsp://{ip}:{port}/ RTSP/1.0\r\nCSeq: 1\r\n"
+                           f"User-Agent: warden\r\n\r\n").encode())
+                r=c.recv(1200).decode("utf8","replace")
+        except Exception: return ""
+        if not r.upper().startswith("RTSP"): return ""
+        m=re.search(r"(?im)^(server|public|www-authenticate):\s*(.+)$",r)
+        return "rtsp "+re.sub(r"\s+"," ",m.group(2)).strip()[:48] if m else "rtsp alive"
+
     def http_fp(self,gw):
         for port in (80,8080,443,8000,8443):
             r=self._http(gw,port,"/",6000)
             if not r: continue
             srv=re.search(r"(?im)^server:\s*(.+)$",r)
             ttl=re.search(r"(?is)<title>(.*?)</title>",r)
+            realm=re.search(r"(?im)^www-authenticate:\s*(.+)$",r)
             bits=[]
             if srv: bits.append(srv.group(1).strip()[:40])
             if ttl:
                 t=re.sub(r"\s+"," ",ttl.group(1)).strip()
                 if t: bits.append(t[:40])
+            if realm: bits.append(realm.group(1).strip()[:40])
             if bits: return " / ".join(bits)
         return ""
 
-    def snmp(self,gw,community="public"):
+    def snmp(self,ip,community="public"):
         oid=bytes([0x2b,6,1,2,1,1,1,0])
         vb=bytes([0x30,len(oid)+4])+bytes([0x06,len(oid)])+oid+bytes([0x05,0])
         pdu=bytes([0xa0,len(vb)+12,0x02,0x04,0,0,0,1,0x02,0x01,0,0x02,0x01,0])+vb
         pkt=bytes([0x30,len(pdu)+9,0x02,0x01,0x01,0x04,len(community)])+community.encode()+pdu
         try:
             s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.settimeout(1.5)
-            s.sendto(pkt,(gw,161)); data,_=s.recvfrom(2048); s.close()
+            s.sendto(pkt,(ip,161)); data,_=s.recvfrom(2048); s.close()
         except Exception: return ""
         out=[]; i=0
         while i<len(data):
@@ -635,10 +805,75 @@ class EthProbe:
             else: i+=1
         return " ".join(out)[:120]
 
+    def snmp_walk(self,ip,oid,community="public"):
+        """Walk one SNMP table.  Numeric OIDs so the index (an address) is readable."""
+        if not shutil.which("snmpwalk"): return []
+        rc,out,err=_proc(["snmpwalk","-v2c","-c",community,"-On","-t","2","-r","1",ip,oid],16)
+        return [l for l in out.splitlines() if "=" in l]
+
+    def snmp_arp(self, ip):
+        """Neighbour cache. RFC 4293 table first, then the deprecated ones."""
+        ips=set(); macs={}
+        if not shutil.which("snmpwalk"):
+            if not self.no_snmp:
+                self.no_snmp=True
+                self.emit("log",MED,"eth: snmpwalk missing - install net-snmp")
+            return ips,macs
+        for oid in ("1.3.6.1.2.1.4.35.1.4", ARP_OID, ARP6_OID):
+            for comm in ("public","private"):
+                for line in self.snmp_walk(ip,oid,comm):
+                    head,_,val=line.partition("=")
+                    tail=head.strip().split(".")
+                    if len(tail)<4: continue
+                    octs=re.findall(r"\b([0-9A-Fa-f]{2})\b",val)
+                    a=".".join(tail[-4:])
+                    if not private_ip(a) or a==ip: continue
+                    ips.add(a)
+                    mac=":".join(x.lower() for x in octs[:6])
+                    if len(octs)>=6 and mac!="00:00:00:00:00:00": macs[a]=mac
+                if ips: return ips,macs
+        return ips,macs
+
+    def snmp_lldp(self,ip):
+        names=set()
+        for oid in (LLDP_OID,CDP_OID):
+            for line in self.snmp_walk(ip,oid):
+                v=line.partition("=")[2]
+                m=re.search(r'STRING:\s*"?([^"]+)"?',v)
+                if m:
+                    n=m.group(1).strip()
+                    if 1<len(n)<40: names.add(n)
+            if names: break
+        return names
+
+    def client_list(self,ip):
+        """Scrape a client table out of whatever admin surface answers."""
+        found=set()
+        for path in CLIENT_PATHS:
+            for port in (80,8080,8000,443):
+                r=self._http(ip,port,path,10000)
+                if not r: continue
+                for m in re.finditer(r"\b(\d{1,3}(?:\.\d{1,3}){3})\b",r):
+                    a=m.group(1)
+                    if a==ip or not private_ip(a): continue
+                    found.add(a)
+                if len(found)>=40: return found
+            if found: return found
+        return found
+
+    def nbt(self,ip):
+        if not shutil.which("nmblookup"): return ""
+        rc,out,err=_proc(["nmblookup","-A",ip],5)
+        names=[m.group(1) for m in re.finditer(r"^\s*(\S+)\s+<",out,re.M)]
+        return ",".join(dict.fromkeys(names))[:60]
+
     def enrich(self,ip,mac):
         name=""
         try: name=socket.gethostbyaddr(ip)[0]
         except Exception: pass
+        if not name and shutil.which("avahi-resolve"):
+            name=_run(["avahi-resolve","-a",ip],4).split()[-1].strip()
+        if not name: name=self.nbt(ip).split(",")[0]
         if not name:
             r=self._http(ip,80,"/",1800)
             t=re.search(r"(?is)<title>(.*?)</title>",r)
@@ -652,29 +887,107 @@ class EthProbe:
             with socket.create_connection((ip,port),t): return True
         except Exception: return False
 
+    def _services(self,e,hard):
+        """Ports, banners, realms, RTSP, SNMP, NetBIOS.  Shared by both verbs."""
+        ip=e.ip; parts=[]
+        for _ in range(2 if hard else 1):
+            subprocess.run(["ping","-c1","-W1","-n","-q",ip],stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL,timeout=2)
+        hits=[p for p in HOST_PORTS if self._tcp(ip,p,0.3 if hard else 0.45)]
+        title=""; realm=""; rtsp=""; snmp=""; nb=""
+        for port in (80,8080,8000,443,8443):
+            r=self._http(ip,port,"/",2600)
+            if not r: continue
+            m=re.search(r"(?im)^www-authenticate:\s*(.+)$",r)
+            if m: realm=re.sub(r"\s+"," ",m.group(1)).strip()[:40]
+            srv=re.search(r"(?im)^server:\s*(.+)$",r)
+            t=re.search(r"(?is)<title>(.*?)</title>",r)
+            if srv and not title: title=srv.group(1).strip()[:40]
+            if t:
+                tt=re.sub(r"\s+"," ",t.group(1)).strip()
+                if tt: title=tt[:40]
+            if title or realm: break
+        if 554 in hits or 8554 in hits:
+            rtsp=self._rtsp(ip,554 if 554 in hits else 8554)
+        if hard or 445 in hits or 139 in hits: nb=self.nbt(ip)
+        if hard: snmp=self.snmp(ip)
+        if hits: parts.append("open "+",".join(map(str,hits)))
+        if title: parts.append(f'"{title}"')
+        if realm: parts.append("realm "+realm)
+        if rtsp: parts.append(rtsp)
+        if snmp: parts.append("snmp "+snmp[:40])
+        if nb: parts.append("netbios "+nb)
+        info={"realm":realm,"rtsp":rtsp,"snmp":snmp,"netbios":nb}
+        return parts,info,title
+
     def ask_host(self,e):
         ip=e.ip
-        self.store.ask(e.mac,"ASKING",f"ask {ip}: what do you expose?")
-        hits=[]
-        for port in (22,80,443,554,8080,9100):
-            if self._tcp(ip,port): hits.append(port)
-        title=""
-        for port in (80,8080,8000):
-            r=self._http(ip,port,"/",2000)
-            t=re.search(r"(?is)<title>(.*?)</title>",r)
-            if t: title=re.sub(r"\s+"," ",t.group(1)).strip()[:40]; break
-        if hits or title:
+        n=self.press[e.mac]; hard = n>=1 or self.cfg["force"]>=2
+        self.store.ask(e.mac,"ASKING",
+            f"press {ip}: ports / banners / realm [press {n+1}{' HARD' if hard else ''}]")
+        parts,info,title=self._services(e,hard)
+        if parts:
             with self.store.lock: e.replied+=1
-            parts=[]
-            if hits: parts.append("open "+",".join(map(str,hits)))
-            if title: parts.append('title "%s"'%title)
+            self.press[e.mac]=0
             self.store.ask(e.mac,"REPLY",f"{ip}: "+" | ".join(parts))
-            if title and not e.ssid: e.ssid=title; self.cls.run(e)
+            with self.store.lock: e.ble.update({k:v for k,v in info.items() if v})
+            if not e.ssid and title: e.ssid=title[:34]
+            self.cls.run(e)
         else:
-            self.store.ask(e.mac,"NO REPLY",f"{ip}: probed ports closed")
+            self.press[e.mac]=n+1
+            self.store.ask(e.mac,"NO REPLY",
+                           f"{ip}: silent on {len(HOST_PORTS)} ports [press {n+1}]")
+
+    def ask_peer(self, e):
+        """Ask a peer who it can see, then place what it names one hop under it."""
+        ip=e.ip
+        n=self.press[e.mac]; hard = n>=1 or self.cfg["force"]>=2
+        self.store.ask(e.mac,"ASKING",
+            f"ask {ip}: who can you see / who are you connected to? "
+            f"[press {n+1}{' HARD' if hard else ''}]")
+        parts,info,title=self._services(e,hard)
+        arp,mac_map=self.snmp_arp(ip)
+        for a,m in mac_map.items(): self.ip_macs.setdefault(a,m)
+        ads=self.advertise()
+        near={a:v for a,v in ads.items() if a in arp}
+        lldp=self.snmp_lldp(ip)
+        cl=self.client_list(ip) if hard else set()
+        if arp: parts.append(f"arp {len(arp)} peer(s)")
+        if near: parts.append(f"{len(near)} co-visible advertiser(s)")
+        if cl: parts.append(f"{len(cl)} client(s) in admin page")
+        if lldp: parts.append("lldp "+",".join(sorted(lldp)[:4]))
+        info["arp_table"]=len(arp); info["peers"]=0
+        if lldp: info["lldp"]=",".join(sorted(lldp))[:80]
+        if self.snmp_walk(ip,CDP_OID): info["cdp"]="yes"
+        placed=0
+        named=set(arp)|set(near)|cl
+        for nip in named:
+            if nip in (ip,self.gw,self._local_ip()) or not private_ip(nip): continue
+            d=min(self.cfg["max_depth"],e.depth+1)
+            mac=self.mac_for(nip) or mac_map.get(nip) or neigh_mac(nip,self.iface) or ip_mac(nip)
+            ne,deepened=self.store.place(mac,d,e.mac,ip=nip)
+            if deepened and ne:
+                placed+=1
+                self.emit("log",ne.tier,f"hop {ne.depth} via {e.ip} -> {nip} {ne.name[:16]}")
+        if placed:
+            self.store.hops+=placed; info["peers"]=placed
+            with ThreadPoolExecutor(max_workers=8) as ex:
+                list(ex.map(lambda a:self.enrich(*a),
+                            [(q,self.mac_for(q) or ip_mac(q)) for q in list(named)[:24]]))
+        if parts:
+            with self.store.lock: e.replied+=1
+            self.press[e.mac]=0
+            self.store.ask(e.mac,"REPLY",f"{ip}: "+" | ".join(parts))
+            with self.store.lock: e.ble.update({k:v for k,v in info.items() if v})
+            if not e.ssid and title: e.ssid=title[:34]
+            self.cls.run(e)
+        else:
+            self.press[e.mac]=n+1
+            self.store.ask(e.mac,"NO REPLY",
+                           f"{ip}: named nobody, no cache exposed [press {n+1}]")
 
     def reprobe_router(self):
-        self.store.ask(self.gw,"ASKING",f"router {self.gw}: re-enumerate LAN")
+        self.store.ask(self.gw,"ASKING",f"router {self.gw}: re-enumerate LAN now")
         before=len(self.hosts)
         self.query_router(); self.sweep(None)
         d=len(self.hosts)-before
@@ -682,7 +995,7 @@ class EthProbe:
             with self.store.lock:
                 for x in self.store.ents.values():
                     if x.ip==self.gw: x.replied+=1
-            self.store.ask(self.gw,"REPLY",f"router returned {d} new host(s)")
+            self.store.ask(self.gw,"REPLY",f"router forced to yield {d} new host(s)")
         else:
             self.store.ask(self.gw,"REPLY","router: no change")
 
@@ -691,9 +1004,11 @@ class EthProbe:
         if not ip: return
         base=ip.rsplit(".",1)[0]
         targets=[f"{base}.{n}" for n in range(1,255) if f"{base}.{n}"!=ip]
+        hard=self.cfg["force"]>=2
         def ping(t):
-            subprocess.run(["ping","-c1","-W1","-n","-q",t],stdout=subprocess.DEVNULL,
-                           stderr=subprocess.DEVNULL,timeout=2)
+            for _ in range(2 if hard else 1):
+                subprocess.run(["ping","-c1","-W1","-n","-q",t],stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL,timeout=2)
         with ThreadPoolExecutor(max_workers=48) as ex:
             list(ex.map(ping,targets))
         fresh=[]
@@ -701,19 +1016,19 @@ class EthProbe:
             m=re.match(r"(\d+\.\d+\.\d+\.\d+).*lladdr ([0-9a-f:]{17})",line)
             if not m: continue
             host,mac=m.group(1),m.group(2)
-            if host==ip or host==self.gw or host in self.hosts: continue
-            self.hosts.add(host)
-            e=self.store.upsert(mac,-42,src="eth",ip=host,depth=2,parent=self.gw_mac or self.gw)
-            if e:
-                self.cls.run(e); fresh.append((host,mac))
+            if host==ip or host==self.gw: continue
+            self.ip_macs[host]=mac
+            e,deepened=self.store.place(mac,2,self.gw_mac or self.gw,ip=host)
+            if e and deepened:
+                fresh.append((host,mac))
                 self.emit("log",e.tier,f"wired host {host} {e.name[:18]}")
         if fresh:
-            self.store.ask(self.gw,"REPLY",f"router answered: {len(fresh)} wired host(s) resolved")
+            self.store.ask(self.gw,"REPLY",f"router yielded {len(fresh)} wired host(s)")
             with ThreadPoolExecutor(max_workers=12) as ex:
                 list(ex.map(lambda a:self.enrich(*a),fresh[:40]))
         self.round+=1
         if fresh or self.round%4==0:
-            self.emit("log",UNK,f"eth sweep: {len(self.hosts)} hosts ({len(fresh)} new)")
+            self.emit("log",UNK,f"eth sweep: {len(self.ip_macs)} hosts ({len(fresh)} new)")
 
 class ManagedScan:
     def __init__(self,iface,store,cfg,cls,emit):
@@ -859,20 +1174,22 @@ class RustPump:
         except Exception: pass
 
 class BtProbe:
-    """Bluetooth interrogator.  Mirrors EthProbe end to end.
+    """Bluetooth interrogator.  Mirrors EthProbe end to end, and presses hard.
 
-    The adapter is the router: it is asked first, for its own address, name, class,
-    modalias and profile list.  Peers are the sweep: every device BlueZ knows is
-    enumerated and then asked, in its own session, for a name (Device1.Name / Alias,
-    L2CAP remote name, GATT Device Name characteristic), its address type, its class
-    and appearance, its SDP service records and, when it exposes PAN, the address it
-    hands out on the bnep link.
+    The adapter is the router: it is pressed first, for its own address, address type,
+    name, class, modalias and profile list.  Peers are the sweep: everything BlueZ
+    knows is enumerated and then worked over, in its own session, with an escalating
+    ladder that grows each time it stays quiet —
 
-    Discovery still runs on the BlueZ ladder (btmon -> dbus-monitor -> bluetoothctl)
-    so RSSI keeps flowing while interrogation happens on a second thread.  Control is
-    done over busctl because bluetoothctl's non-interactive output is unreliable on
-    BlueZ >= 5.55 and `bluetoothctl list` no longer prints the hciN node at all.
-    Every child is line-buffered via stdbuf so adverts arrive as they happen.
+      passive self-report -> l2ping baseband pressure -> remote name demand ->
+      SDP browse + per-protocol service search -> connect and full GATT enumeration
+      -> RFCOMM and L2CAP channel opens -> PAN connect for its handed-out address ->
+      pairing attempt to unlock protected names.
+
+    Discovery runs on the BlueZ ladder (btmon -> dbus-monitor -> bluetoothctl) so RSSI
+    keeps flowing while interrogation happens on a second thread.  Control is done over
+    busctl because bluetoothctl's non-interactive output is unreliable on BlueZ >= 5.55
+    and `bluetoothctl list` no longer prints the hciN node at all.
     """
     def __init__(self,dev,path,store,cfg,cls,emit):
         self.dev,self.adapter,self.store,self.cfg,self.cls,self.emit=dev,path or "/org/bluez/"+dev,store,cfg,cls,emit
@@ -880,7 +1197,7 @@ class BtProbe:
         self.hits=defaultdict(list); self.seen={}; self.devices=set()
         self.adv=0; self.proc=None; self.filtered=False; self.warned=False
         self.round=0; self.adapter_mac=""; self.adapter_done=False
-        self.interrogated={}
+        self.interrogated={}; self.press=defaultdict(int); self.last_inq=0.0
     # ---- dbus plumbing
     def _call(self,*a):
         # the -- stops getopt from eating negative values such as RSSI -100
@@ -921,6 +1238,43 @@ class BtProbe:
         try: txt=bytes(vals).decode("utf8","replace")
         except Exception: return ""
         return txt.strip("\x00 \r\n\t")
+    # ---- raw-link pressure
+    def _l2ping(self,mac,count=3):
+        """L2CAP echo: makes the baseband answer whether or not it is connected."""
+        if not shutil.which("l2ping"): return None
+        rc,out,err=_proc(["l2ping","-i",self.dev,"-c",str(count),"-s","44","-t","3",mac],4+count*4)
+        rtts=[int(m.group(1)) for m in re.finditer(r"time (\d+) ms",out)]
+        return sum(rtts)/len(rtts) if rtts else None
+    def _name(self,mac,tries=3):
+        """Remote name request, repeated.  Some stacks drop the first one."""
+        if not shutil.which("hcitool"): return ""
+        for i in range(max(1,tries)):
+            n=_run(["hcitool","-i",self.dev,"name",mac],8).strip()
+            if n and not n.lower().startswith(("name request","not found","device is not","can't")):
+                return n
+            time.sleep(0.25+i*0.35)
+        return ""
+    def _link(self,mac):
+        """Link quality / rssi / tx power on an established link."""
+        if not shutil.which("hcitool"): return {}
+        out={}
+        for key,cmd in (("rssi",["hcitool","-i",self.dev,"rssi",mac]),
+                        ("lq",["hcitool","-i",self.dev,"lq",mac]),
+                        ("txp",["hcitool","-i",self.dev,"tpl",mac])):
+            v=_run(cmd,5).strip()
+            m=re.search(r"(-?\d+)",v)
+            if m: out[key]=m.group(1)
+        return out
+    def _rfcomm(self,mac,ch,t=2.0):
+        try:
+            s=socket.socket(socket.AF_BLUETOOTH,socket.SOCK_STREAM,socket.BTPROTO_RFCOMM)
+            s.settimeout(t); s.connect((mac,int(ch))); s.close(); return True
+        except Exception: return False
+    def _l2cap(self,mac,psm,t=1.5):
+        try:
+            s=socket.socket(socket.AF_BLUETOOTH,socket.SOCK_SEQPACKET,socket.BTPROTO_L2CAP)
+            s.settimeout(t); s.connect((mac,int(psm))); s.close(); return True
+        except Exception: return False
     # ---- lifecycle
     def _resolve(self):
         if self.adapter and "StartDiscovery" in _run(
@@ -1045,7 +1399,9 @@ class BtProbe:
             time.sleep(0.1)
         while not stop.is_set():
             try:
-                self.query_adapter(); self.sweep()
+                self.query_adapter()
+                if self.cfg["force"]>=3: self.inquiry()
+                self.sweep()
             except Exception:
                 logerr("bt loop"); self.emit("log",MED,"bt: round error (errors.log)")
             for _ in range(int(max(15,self.cfg["bt_interval"])*10)):
@@ -1129,7 +1485,21 @@ class BtProbe:
             hist=[r for (ts,r) in self.hits.get(mac,[]) if t-ts<8]
         if not hist: return ("absent",-90.0,0)
         return ("present",sum(hist)/len(hist),len(hist))
-    # ---- interrogation (the "ask")
+    # ---- active inquiry
+    def inquiry(self,seconds=8):
+        """Active inquiry scan: flushes the cache and makes the neighbourhood answer."""
+        if not shutil.which("hcitool"): return 0
+        if now()-self.last_inq < 25: return 0
+        self.last_inq=now()
+        rc,out,err=_proc(["hcitool","-i",self.dev,"inq","--flush"],seconds+5)
+        n=0
+        for line in out.splitlines():
+            m=re.match(r"([0-9A-Fa-f:]{17})\s+(.*)",line.strip())
+            if m:
+                self._meta(m.group(1).lower(),ssid=m.group(2).strip()[:34]); n+=1
+        if n: self.emit("log",UNK,f"bt inquiry: {n} device(s) forced to answer")
+        return n
+    # ---- interrogation (the press)
     def query_adapter(self):
         """Adapter self-report: address, address type, name, class, modalias, profiles."""
         if self.adapter_done and self.adapter_mac: return
@@ -1140,7 +1510,7 @@ class BtProbe:
         name=p.get("Alias") or p.get("Name") or ""
         if mac: self.adapter_mac=mac
         ident=mac or self.adapter
-        self.store.ask(ident,"ASKING",f"adapter {self.dev}: address / name / class?")
+        self.store.ask(ident,"ASKING",f"press adapter {self.dev}: address / name / class?")
         bits=[]
         if mac: bits.append(f"address {mac}")
         if p.get("AddressType"): bits.append("addrtype "+p["AddressType"])
@@ -1159,38 +1529,65 @@ class BtProbe:
         self.store.ask(ident,"REPLY",f"adapter {self.dev}: "+(" | ".join(bits) or "no detail"))
         self.emit("log",UNK,f"bt adapter {self.dev}: "+(" ".join(bits[:3]) or "anonymous"))
         self.adapter_done=True
-    def sdp(self,mac):
-        """SDP browse: the bluetooth port scan.  Records carry service names and UUIDs."""
+    def sdp(self,mac,hard=False):
+        """SDP browse: the bluetooth port scan.  Hard mode adds per-protocol searches."""
         if not shutil.which("sdptool"): return []
-        rc,out,err=_proc(["sdptool","browse",mac],14)
-        if rc!=0 and not out: return []
+        cmds=[["sdptool","browse",mac]]
+        if hard:
+            cmds=[["sdptool","browse","--tree","--profiles",mac],
+                  ["sdptool","records",mac],
+                  ["sdptool","search","--bdaddr",mac,"0x0100"],
+                  ["sdptool","search","--bdaddr",mac,"0x0003"]]
         keep=[]; seen=set()
-        for line in out.splitlines():
-            s=line.strip()
-            hit=""
-            if s.startswith("Service Name:"): hit=s
-            elif s.startswith("Service RecHandle:"): hit="rec "+s.split(":")[-1].strip()
-            elif s.startswith(("Channel:","PSM:")): hit=s
-            elif re.match(r"^0x[0-9a-fA-F]{4,8}$",s): hit=s
-            if hit and hit not in seen:
-                seen.add(hit); keep.append(hit)
-        return keep[:24]
-    def gatt(self,mac):
-        """Connect once, read Device Name / Appearance / Manufacturer, disconnect."""
+        for cmd in cmds:
+            rc,out,err=_proc(cmd,14)
+            if not out: continue
+            for line in out.splitlines():
+                s=line.strip(); hit=""
+                if s.startswith("Service Name:"): hit=s
+                elif s.startswith("Service RecHandle:"): hit="rec "+s.split(":")[-1].strip()
+                elif s.startswith(("Channel:","PSM:")): hit=s
+                elif re.match(r"^0x[0-9a-fA-F]{4,8}$",s): hit=s
+                if hit and hit not in seen:
+                    seen.add(hit); keep.append(hit)
+            if len(keep)>=24: break
+        return keep[:40]
+    def gatt(self,mac,hard=False):
+        """Connect, enumerate services, read name/appearance/maker (+all in hard mode)."""
         path=self.devpath(mac)
         if not path: return {}
         rc,out,err=self._call("org.bluez",path,"org.bluez.Device1","Connect")
         if rc!=0 and "already" not in (out+err).lower(): return {}
-        vals={}
+        vals={}; budget=time.time()+(16 if hard else 8)
         try:
             time.sleep(1.3)
             tree=_run(["busctl","--system","tree","org.bluez"],10)
-            for c in sorted(set(re.findall(re.escape(path)+r"/service\d+/char\d+",tree))):
-                uuid=(self.props(c,"org.bluez.GattCharacteristic1").get("UUID") or "").lower()
-                key=GATT_KEYS.get(uuid)
-                if not key: continue
-                v=self.read_char(c)
-                if v: vals[key]=v[:40]
+            svcs=sorted(set(re.findall(re.escape(path)+r"/service\d+",tree)))
+            if svcs: vals["gatt_services"]=len(svcs)
+            chars=[]
+            for svc in svcs:
+                su=(self.props(svc,"org.bluez.GattService1").get("UUID") or "").lower()
+                if su: vals.setdefault("gatt_uuids",[]).append(su)
+                chars+=sorted(set(re.findall(re.escape(svc)+r"/char\d+",tree)))
+            if hard:
+                for c in chars[:60]:
+                    if time.time()>budget: break
+                    ch=self.props(c,"org.bluez.GattCharacteristic1")
+                    uuid=(ch.get("UUID") or "").lower()
+                    if "read" not in [str(x).lower() for x in (ch.get("Flags") or [])]: continue
+                    v=self.read_char(c)
+                    if not v: continue
+                    key=GATT_KEYS.get(uuid)
+                    if key: vals[key]=v[:40]
+                    else: vals.setdefault("gatt_values",[]).append(f"{uuid[:8]}={v[:20]}")
+                    if len(vals.get("gatt_values",[]))>=12: break
+            else:
+                for c in chars:
+                    uuid=(self.props(c,"org.bluez.GattCharacteristic1").get("UUID") or "").lower()
+                    key=GATT_KEYS.get(uuid)
+                    if not key: continue
+                    v=self.read_char(c)
+                    if v: vals[key]=v[:40]
         finally:
             self._call("org.bluez",path,"org.bluez.Device1","Disconnect")
         return vals
@@ -1199,11 +1596,37 @@ class BtProbe:
         if not iface: return ""
         m=re.search(r"inet (\d+\.\d+\.\d+\.\d+)",_run(["ip","-4","addr","show","dev",iface]))
         return m.group(1) if m else ""
-    def interrogate(self,e,quiet=False):
-        """Ask one device who it is.  Returns a short list of findings."""
+    def pan(self,e,mac):
+        """Bring up the PAN link and take the address it hands out."""
+        path=self.devpath(mac)
+        if not path: return ""
+        net=self.props(path,"org.bluez.Network1")
+        if not net: return ""
+        uuid=net.get("UUID") or "00001116-0000-1000-8000-00805f9b34fb"
+        rc,out,err=self._call("org.bluez",path,"org.bluez.Network1","Connect",uuid)
+        if rc!=0 and "already" not in (out+err).lower(): return ""
+        for _ in range(10):
+            time.sleep(0.4)
+            ip=self.net_of(e)
+            if ip: return ip
+        return ""
+    def pair(self,mac):
+        """SSP attempt, to unlock names and protected GATT."""
+        if not shutil.which("bluetoothctl"): return ""
+        rc,out,err=_proc(["bluetoothctl","--timeout","12","--","pair",mac],18)
+        txt=(out+err).lower()
+        if "successful" in txt or "already" in txt: return "ok"
+        return ""
+    def interrogate(self,e,quiet=False,hard=None):
+        """Work one device over.  Returns the findings; raises its press count if silent."""
         mac=e.mac; who=f"{e.name[:20]} ({mac})"
-        if not quiet: self.store.ask(mac,"ASKING",f"ask {who}: name / address / class / services?")
+        n=self.press[mac]
+        if hard is None: hard = n>=1 or self.cfg["force"]>=2
+        if not quiet:
+            self.store.ask(mac,"ASKING",
+                f"press {who}: name / address / class / services [press {n+1}{' HARD' if hard else ''}]")
         found=[]; info={}
+        # 1 — passive self-report
         path=self.devpath(mac)
         if path:
             p=self.props(path,"org.bluez.Device1")
@@ -1224,19 +1647,52 @@ class BtProbe:
             if p.get("Modalias"): found.append("modalias "+p["Modalias"][:32])
             if p.get("ManufacturerData"): found.append("manuf blob")
             if info.get("net_iface"): found.append("PAN "+info["net_iface"])
-        if not info.get("Name") and shutil.which("hcitool"):
-            n=_run(["hcitool","-i",self.dev,"name",mac],8).strip()
-            if n and not n.lower().startswith(("name request","not found","device is not","can't")):
-                info["l2cap_name"]=n; found.append(f'l2cap name "{n[:32]}"')
-        sdp=self.sdp(mac)
+            # 2 — baseband pressure
+            rtt=self._l2ping(mac,1 if not hard else 4)
+            if rtt is not None:
+                info["rtt_ms"]=f"{rtt:.0f}"; found.append(f"l2ping {rtt:.0f} ms")
+            link=self._link(mac)
+            if link:
+                info["link"]=link
+                found.append("link "+"/".join(f"{k}={v}" for k,v in link.items()))
+        # 3 — demand the name
+        if not info.get("Name"):
+            nm=self._name(mac,2 if not hard else 4)
+            if nm: info["l2cap_name"]=nm; found.append(f'name forced "{nm[:32]}"')
+        # 4 — services
+        sdp=self.sdp(mac,hard=hard)
         if sdp:
             info["sdp"]=sdp; found.append(f"sdp {len(sdp)} record(s)")
-        gatt=self.gatt(mac)
+        # 5 — connect and enumerate
+        gatt=self.gatt(mac,hard=hard)
         if gatt:
             info.update(gatt)
             if gatt.get("gatt_name"): found.append(f'gatt name "{gatt["gatt_name"][:32]}"')
             if gatt.get("gatt_appearance"): found.append("gatt appearance")
             if gatt.get("gatt_maker"): found.append(f'maker "{gatt["gatt_maker"][:32]}"')
+            if gatt.get("gatt_services"): found.append(f"{gatt['gatt_services']} gatt service(s)")
+            if gatt.get("gatt_values"): found.append(f"{len(gatt['gatt_values'])} readable value(s)")
+        # 6 — open the channels SDP just advertised
+        if hard:
+            chans=[int(m.group(1)) for m in re.finditer(r"Channel:\s*(\d+)"," ".join(sdp))]
+            psms=[int(m.group(1)) for m in re.finditer(r"PSM:\s*(\d+)"," ".join(sdp))]
+            if chans:
+                ok=[c for c in chans[:6] if self._rfcomm(mac,c)]
+                if ok: info["rfcomm"]=ok; found.append("rfcomm open "+",".join(map(str,ok)))
+            if psms:
+                ok=[p for p in psms[:6] if self._l2cap(mac,p)]
+                if ok: info["l2cap"]=ok; found.append("l2cap open "+",".join(map(str,ok)))
+        # 7 — pull a network address out of PAN
+        if info.get("net_iface"):
+            ip=self.pan(e,mac)
+            if ip: e.ip=ip; found.append("ip "+ip)
+        # 8 — pair to unlock protected names
+        if hard and not (info.get("Name") or info.get("l2cap_name") or info.get("gatt_name")):
+            st=self.pair(mac)
+            if st:
+                info["paired"]=True; found.append("pair "+st)
+                nm=self._name(mac,1)
+                if nm: info["l2cap_name"]=nm; found.append(f'name "{nm[:32]}"')
         if info:
             with self.store.lock: e.ble.update(info)
             nm=info.get("gatt_name") or info.get("l2cap_name") or info.get("Name") or info.get("Alias")
@@ -1247,19 +1703,21 @@ class BtProbe:
                     if BT_MAJOR.get(maj): e.model=BT_MAJOR[maj]
                     if BT_MINOR.get(mn): e.model=BT_MINOR[mn]
                 except Exception: pass
-            if info.get("net_iface") and not e.ip:
-                ip=self.net_of(e)
-                if ip: e.ip=ip; found.append("ip "+ip)
             self.cls.run(e)
-        if not quiet:
-            if found: self.store.ask(mac,"REPLY",f"{who}: "+" | ".join(found))
-            else: self.store.ask(mac,"NO REPLY",f"{who}: no name / services readable")
+        if found:
+            self.press[mac]=0
+            if not quiet: self.store.ask(mac,"REPLY",f"{who}: "+" | ".join(found))
+        else:
+            self.press[mac]=n+1
+            if not quiet:
+                self.store.ask(mac,"NO REPLY",
+                               f"{who}: silent to {n+1} press(es), escalating next pass")
         return found
     def ask_device(self,e):
-        """Walker entry point: presence check plus full interrogation."""
+        """Walker entry point: presence check plus a full press."""
         who=f"{e.name[:20]} ({e.mac})"
         st,rssi,_=self.ask(e.mac)
-        self.store.ask(e.mac,"ASKING",f"ask {who}: present? name / class / services?")
+        self.store.ask(e.mac,"ASKING",f"press {who}: present? name / class / services?")
         found=self.interrogate(e,quiet=True)
         if st=="present" or found:
             with self.store.lock: e.replied+=1
@@ -1267,22 +1725,23 @@ class BtProbe:
             parts.extend(found)
             self.store.ask(e.mac,"REPLY",f"{who}: "+(" | ".join(parts) or "present"))
         else:
-            self.store.ask(e.mac,"NO REPLY",f"{who}: gone from range")
+            self.store.ask(e.mac,"NO REPLY",f"{who}: gone from range, will press harder")
     def reprobe_adapter(self):
         self.store.ask(self.adapter_mac or self.adapter,"ASKING",
-                       f"adapter {self.dev}: re-enumerate peers")
+                       f"adapter {self.dev}: re-enumerate peers now")
         before=len(self.devices)
-        self.adapter_done=False; self.query_adapter(); self.sweep(force=True)
+        self.adapter_done=False; self.query_adapter(); self.inquiry(); self.sweep(force=True)
         d=len(self.devices)-before
         if d>0:
             with self.store.lock:
                 for x in self.store.ents.values():
                     if x.ble.get("adapter"): x.replied+=1
-            self.store.ask(self.adapter_mac or self.adapter,"REPLY",f"adapter returned {d} new peer(s)")
+            self.store.ask(self.adapter_mac or self.adapter,"REPLY",
+                           f"adapter forced to yield {d} new peer(s)")
         else:
             self.store.ask(self.adapter_mac or self.adapter,"REPLY","adapter: no change")
     def sweep(self,force=False):
-        """Enumerate every peer BlueZ already knows and ask the ones due for a probe."""
+        """Enumerate every peer BlueZ knows and press the ones that are due."""
         peers=[]
         for m in re.finditer(r"/org/bluez/hci\d+/dev_([0-9A-Fa-f]{2}(?:_[0-9A-Fa-f]{2}){5})",
                              _run(["busctl","--system","tree","org.bluez"],10)):
@@ -1290,9 +1749,18 @@ class BtProbe:
             if mac not in peers: peers.append(mac)
         for mac in list(self.devices):
             if mac not in peers: peers.append(mac)
+        if self.cfg["force"]>=2 and len(peers)<6: self.inquiry()
         cd=max(15,self.cfg["bt_interval"]); fresh=0
-        for mac in peers:
-            if not force and now()-self.interrogated.get(mac,0) < cd: continue
+        def due(mac):
+            if force: return True
+            base=cd
+            e=self.store.ents.get(mac)
+            if e and e.replied==0: base=max(5,cd//3)   # unanswered get pressed sooner
+            return now()-self.interrogated.get(mac,0) >= base
+        order=sorted(peers,key=lambda m:(self.store.ents[m].replied if m in self.store.ents else 0,
+                                         self.interrogated.get(m,0)))
+        for mac in order:
+            if not due(mac): continue
             self.interrogated[mac]=now()
             e=self.store.ents.get(mac)
             if e is None:
@@ -1301,12 +1769,12 @@ class BtProbe:
             if e is None: continue
             try: self.interrogate(e)
             except Exception:
-                logerr("bt interrogate"); self.store.ask(mac,"NO REPLY",f"{mac}: interrogation error")
+                logerr("bt interrogate"); self.store.ask(mac,"NO REPLY",f"{mac}: press error")
             fresh+=1
             if fresh>=8: break
         self.round+=1
         if fresh or self.round%4==0:
-            self.emit("log",UNK,f"bt sweep: {len(peers)} known, {fresh} asked")
+            self.emit("log",UNK,f"bt sweep: {len(peers)} known, {fresh} pressed")
     # ---- last resort
     def _fallback(self,stop):
         if shutil.which("bluetoothctl"):
@@ -1380,25 +1848,33 @@ class Demo:
             time.sleep(0.5)
 
 class Walker:
-    """Asks neighbours what is near them: SA-spoof on radio, service probe on wire,
-    full interrogation over bluetooth."""
+    """Works every contact over: SA-spoof on radio, service probe and peer
+    interrogation on wire, full press over bluetooth.
+
+    Wired hosts get two different verbs.  Depth 1 is asked what it exposes.
+    Depth 2 and beyond is asked who it can see, and whatever it names is promoted
+    a hop deeper, so the walk grows outward instead of stopping at the router's
+    first ring.  Unanswered devices jump the queue and get a shorter cooldown.
+    """
     ASKABLE = ("open-ap","client","wpa2","managed","wired","ble","bt")
     def __init__(self,store,cfg,inj,ethp,btp,emit):
         self.store,self.cfg,self.inj,self.ethp,self.btp,self.emit=store,cfg,inj,ethp,btp,emit
     def run(self,stop):
         have_inj=bool(self.inj and self.inj.open())
-        self.emit("log",UNK,"asker: "+("sa-spoof + service probe + bt interrogation" if have_inj
-                                        else "service probe + bt interrogation (no injection)"))
+        self.emit("log",UNK,"asker: "+("sa-spoof + service probe + peer walk + bt press" if have_inj
+                                        else "service probe + peer walk + bt press (no injection)"))
         if not have_inj and not self.ethp and not self.btp:
             self.emit("log",MED,"asker idle: no injection, no wired path, no bt"); return
         asked={}; self.idle=0
         while not stop.is_set():
             time.sleep(0.5)
-            cd=self.cfg["ask_cooldown"]
+            base=self.cfg["ask_cooldown"]
+            def cd_for(e):
+                return max(4,base//3) if e.replied==0 else base
             with self.store.lock:
                 cand=[e for e in self.store.ents.values()
                       if e.consent in self.ASKABLE and e.depth<=self.cfg["max_depth"]
-                      and now()-e.last<300 and now()-asked.get(e.mac,0)>cd]
+                      and now()-e.last<300 and now()-asked.get(e.mac,0)>cd_for(e)]
             if not cand:
                 self.idle+=1
                 if self.idle%40==0:
@@ -1407,8 +1883,10 @@ class Walker:
                     self.emit("log",MED,"asker idle: "+(", ".join(f"{k}={v}" for k,v in by.items()) or "no contacts"))
             else:
                 self.idle=0
-            cand.sort(key=lambda e:(e.depth,-e.rssi))
-            for e in cand[:4]:
+            # silent first, then shallow, then loud
+            cand.sort(key=lambda e:(e.replied,e.depth,-e.rssi))
+            batch=8 if self.cfg["force"]>=2 else 4
+            for e in cand[:batch]:
                 if stop.is_set(): break
                 asked[e.mac]=now()
                 with self.store.lock:
@@ -1416,6 +1894,7 @@ class Walker:
                 try:
                     if e.src=="eth" and self.ethp and e.ip:
                         if e.ble.get("router"): self.ethp.reprobe_router()
+                        elif e.depth>=2: self.ethp.ask_peer(e)
                         else: self.ethp.ask_host(e)
                     elif e.src in ("ble","bt") and self.btp:
                         if e.ble.get("adapter"): self.btp.reprobe_adapter()
@@ -1423,122 +1902,39 @@ class Walker:
                     elif have_inj and e.src=="wifi":
                         self.spoof(e)
                     else:
-                        self.store.ask(e.mac,"NO REPLY",f"{e.name[:20]}: no path to ask")
+                        self.store.ask(e.mac,"NO REPLY",f"{e.name[:20]}: no path to press")
                 except Exception:
                     logerr("walker ask")
-                    self.store.ask(e.mac,"NO REPLY",f"{e.name[:20]}: ask error (errors.log)")
+                    self.store.ask(e.mac,"NO REPLY",f"{e.name[:20]}: press error (errors.log)")
         if self.inj: self.inj.close()
-    def spoof(self,e):
+    def spoof(self, e):
         who=f"{e.name[:20]} ({e.mac})"
-        self.store.ask(e.mac,"ASKING",f"ask {who} via SA-spoof: anything near you?")
-        before=set(self.store.ents)
-        if not self.inj.probe_as(e.mac,(e.ssid or "")[:32].encode()):
+        self.store.ask(e.mac,"ASKING",f"press {who} via SA-spoof: anything near you?")
+        t0=now()
+        tries=2 if self.cfg["force"]>=2 else 1
+        ok=False
+        for _ in range(tries):
+            if self.inj.probe_as(e.mac,(e.ssid or "")[:32].encode()): ok=True
+            time.sleep(self.cfg["dwell"]/1000)
+        if not ok:
             self.store.ask(e.mac,"NO REPLY",f"{who}: injection refused"); return
-        time.sleep(self.cfg["dwell"]/1000)
-        with self.store.lock: new=list(set(self.store.ents)-before)
-        if new:
+        heard=[]
+        with self.store.lock:
+            for n in self.store.ents.values():
+                if n.mac==e.mac or n.muted or n.src!="wifi": continue
+                if n.last>t0: heard.append(n)
+        d=min(self.cfg["max_depth"],e.depth+1); placed=0
+        for n in heard[:24]:
+            ne,deepened=self.store.place(n.mac,d,e.mac)
+            if deepened: placed+=1
+        if heard:
             with self.store.lock: e.replied+=1
-            self.store.ask(e.mac,"REPLY",f"{who} answered with {len(new)} new device(s)")
-            for nm in new:
-                n=self.store.ents[nm]
-                n.depth=min(self.cfg["max_depth"],e.depth+1); n.parent=e.mac
-                self.emit("log",UNK,f"hop {n.depth} via {e.mac} -> {nm}")
+            self.store.hops+=placed
+            self.store.ask(e.mac,"REPLY",
+                f"{who}: {len(heard)} device(s) answered during the window, "
+                f"{placed} re-homed under it")
         else:
-            self.store.ask(e.mac,"REPLY",f"{who}: nothing new in range")
-
-
-DEFAULTS={"max_depth":3,"dwell":120,"channels":CH_ALL,"fire_high":True,"fps":120,
-          "ignore_random":False,"iface":"","ble":"","eth_iface":"","eth_interval":90,
-          "ask_cooldown":15,"mode":"all","export_dir":str(STATE),"bt_interval":45}
-def load_cfg():
-    c=dict(DEFAULTS)
-    if CONF.exists():
-        try:
-            d=json.loads(CONF.read_text())
-            if not d.get("channels"): d["channels"]=CH_ALL
-            c.update(d)
-        except Exception: pass
-    return c
-def save_cfg(c):
-    try: CONF.write_text(json.dumps(c,indent=1))
-    except Exception: pass
-
-RUST_SRC = r'''
-use std::collections::HashMap;
-use std::env; use std::io::{self,Write}; use std::process::Command;
-use std::sync::atomic::{AtomicU32,Ordering}; use std::sync::Arc;
-use std::thread; use std::time::{Duration,Instant};
-const AF_PACKET:i32=17; const SOCK_RAW:i32=3; const ETH_P_ALL:u16=0x0003;
-#[repr(C)] struct Sll{fam:u16,proto:u16,idx:i32,htype:u16,ptype:u8,halen:u8,addr:[u8;8]}
-extern "C"{fn socket(d:i32,t:i32,p:i32)->i32;fn bind(fd:i32,a:*const Sll,l:u32)->i32;
-fn recv(fd:i32,b:*mut u8,l:usize,f:i32)->isize;fn close(fd:i32)->i32;
-fn if_nametoindex(n:*const u8)->u32;}
-fn htons(x:u16)->u16{x.to_be()}
-fn field(i:usize)->(usize,usize){match i{0=>(8,8),1..=2=>(1,1),3=>(4,2),4..=6=>(1,1),
- 7..=10=>(2,2),11..=12=>(1,1),13=>(8,4),14=>(3,1),15=>(8,4),16=>(12,2),17=>(12,8),
- 18..=20=>(12,2),21..=22=>(4,4),_=>(1,1)}}
-fn rt_signal(b:&[u8])->Option<i8>{if b.len()<8{return None}let mut off=4usize;let mut idx=0usize;
- loop{if off+4>b.len(){return None}let w=u32::from_le_bytes([b[off],b[off+1],b[off+2],b[off+3]]);off+=4;
-  if w==0{break}for bit in 0..32{if w&(1<<bit)==0{continue}let fi=idx+bit;let(sz,al)=field(fi);
-   off=(off+al-1)&!(al-1);if off+sz>b.len(){return None}if fi==5{return Some(b[off] as i8)}off+=sz;}
-  idx+=32;if idx>96{return None}}None}
-fn hex(m:&[u8])->String{m.iter().map(|x|format!("{:02x}",x)).collect::<Vec<_>>().join(":")}
-fn ies(b:&[u8])->(String,bool,bool){let mut ssid=String::new();let mut open=true;let mut wps=false;
- let mut i=0usize;while i+2<=b.len(){let id=b[i];let ln=b[i+1] as usize;if i+2+ln>b.len(){break}
-  let v=&b[i+2..i+2+ln];match id{0=>ssid=String::from_utf8_lossy(v).replace('\u{0}',"").replace('\u{fffd}',"?"),
-  48=>open=false,221=>{if ln>=4&&&v[0..4]==&[0x00u8,0x50,0xf2,0x04]{wps=true}},_=>{}}i+=2+ln;}(ssid,open,wps)}
-fn esc(s:&str)->String{let mut o=String::from("\"");for c in s.chars(){match c{'"'=>o.push_str("\\\""),
- '\\'=>o.push_str("\\\\"),c if (c as u32)<0x20=>o.push_str(&format!("\\u{:04x}",c as u32)),c=>o.push(c)}}
- o.push('"');o}
-fn main(){let a:Vec<String>=env::args().collect();let mut iface=String::new();
- let mut chans:Vec<u32>=vec![1,6,11];let mut dwell=120u64;let mut i=1;
- while i<a.len(){match a[i].as_str(){"--iface"=>{iface=a[i+1].clone();i+=2}
-  "--channels"=>{chans=a[i+1].split(',').filter_map(|x|x.trim().parse().ok()).collect();i+=2}
-  "--dwell"=>{dwell=a[i+1].parse().unwrap_or(120);i+=2}_=>i+=1}}
- if iface.is_empty(){eprintln!("need --iface");std::process::exit(2)}
- let cname=format!("{}\0",iface);let idx=unsafe{if_nametoindex(cname.as_ptr())};
- if idx==0{eprintln!("no iface {}",iface);std::process::exit(3)}
- let proto=htons(ETH_P_ALL);let fd=unsafe{socket(AF_PACKET,SOCK_RAW,proto as i32)};
- if fd<0{eprintln!("socket fail (root?)");std::process::exit(4)}
- let sll=Sll{fam:AF_PACKET as u16,proto,idx:idx as i32,htype:1,ptype:0,halen:6,addr:[0;8]};
- if unsafe{bind(fd,&sll,std::mem::size_of::<Sll>() as u32)}<0{eprintln!("bind fail");std::process::exit(5)}
- let ch=Arc::new(AtomicU32::new(chans[0]));let ch2=ch.clone();let ic=iface.clone();
- thread::spawn(move||{let mut k=0usize;loop{let c=chans[k%chans.len()];ch2.store(c,Ordering::Relaxed);
-  let _=Command::new("iw").args(["dev",&ic,"set","channel",&c.to_string()])
-   .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
-  k+=1;thread::sleep(Duration::from_millis(dwell));}});
- let mut seen:HashMap<[u8;6],Instant>=HashMap::new();let mut buf=vec![0u8;4096];
- let so=io::stdout();let mut out=so.lock();
- loop{let n=unsafe{recv(fd,buf.as_mut_ptr(),buf.len(),0)};if n<=0{continue}
-  let f=&buf[..n as usize];if f.len()<4{continue}
-  let rl=(f[2] as usize)|((f[3] as usize)<<8);if rl<8||rl+24>f.len(){continue}
-  let sig=match rt_signal(f){Some(s)=>s,None=>continue};let m=&f[rl..];
-  let fc=u16::from_le_bytes([m[0],m[1]]);let typ=(fc>>2)&3;let sub=(fc>>4)&15;
-  if typ!=0{continue}
-  let (sa,ieoff)=match sub{8|5=>(hex(&m[10..16]),36),4=>(hex(&m[10..16]),24),
-   0|2=>(hex(&m[10..16]),28),_=>continue};
-  if m.len()<ieoff{continue}let(ssid,open,wps)=ies(&m[ieoff..]);
-  let key:[u8;6]=[m[10],m[11],m[12],m[13],m[14],m[15]];let t=Instant::now();
-  if let Some(p)=seen.get(&key){if t.duration_since(*p)<Duration::from_millis(300){continue}}
-  seen.insert(key,t);
-  let line=format!("{{\"t\":{},\"src\":\"wifi\",\"mac\":\"{}\",\"rssi\":{},\"ch\":{},\"ssid\":{},\"open\":{},\"wps\":{}}}\n",
-   std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis(),
-   sa,sig,ch.load(Ordering::Relaxed),esc(&ssid),open,wps);
-  let _=out.write_all(line.as_bytes());let _=out.flush();}}
-'''
-
-def build_sidecar():
-    rustc=shutil.which("rustc")
-    if not rustc: return None
-    src=STATE/"warden_rs.rs"; binp=STATE/"warden-rs"
-    if binp.exists() and (not src.exists() or binp.stat().st_mtime>=src.stat().st_mtime):
-        return str(binp)
-    src.write_text(RUST_SRC)
-    try:
-        subprocess.run([rustc,"-O","-o",str(binp),str(src)],check=True,
-                       stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,timeout=240)
-        return str(binp)
-    except Exception: return None
+            self.store.ask(e.mac,"REPLY",f"{who}: nothing answered in range")
 
 class App:
     def __init__(self,root,cfg,demo=False):
@@ -1711,7 +2107,7 @@ class App:
     def build_asks(self,f):
         head=tk.Frame(f,bg=COL["bg"]); head.pack(fill="x",padx=10,pady=(10,2))
         tk.Label(head,text="ASK LOG",bg=COL["bg"],fg=COL["g"],font=FONT_H).pack(side="left")
-        tk.Label(head,text='each device is asked "who are you / what is near you?" in its own identity',
+        tk.Label(head,text='every contact is worked over in its own identity until it talks',
                  bg=COL["bg"],fg=COL["dim"],font=FONT).pack(side="left",padx=8)
         self.ask_txt=tk.Text(f,bg="#000000",fg=COL["txt"],font=FONT,relief="flat",
                              highlightthickness=1,highlightbackground=COL["line"],wrap="word")
@@ -1737,6 +2133,10 @@ class App:
             widget.grid(row=r,column=1,sticky="w",padx=10); r+=1
         self.hw_lbl=tk.Label(box,text="",bg=COL["bg"],fg=COL["cyan"],font=FONT,justify="left",anchor="w")
         self.hw_lbl.grid(row=r,column=0,columnspan=2,sticky="w",pady=(0,10)); r+=1
+        self.c_force=tk.IntVar(value=self.cfg["force"])
+        row("Force level (1 polite - 3 full)",
+            tk.Spinbox(box,from_=1,to=3,textvariable=self.c_force,width=8,
+                       bg=COL["panel2"],fg=COL["g"],relief="flat",font=FONT))
         self.c_dwell=tk.IntVar(value=self.cfg["dwell"])
         row("Dwell per channel (ms)",tk.Spinbox(box,from_=40,to=2000,increment=10,textvariable=self.c_dwell,
             width=8,bg=COL["panel2"],fg=COL["g"],relief="flat",font=FONT))
@@ -2222,6 +2622,7 @@ class App:
                                     f"dupes {self.store.dupes}\nasks {self.store.nasks} / hops {self.store.hops}\n"
                                     f"gateway {gw[0].ip or gw[0].name if gw else '-'}\n"
                                     f"depth {self.cfg['max_depth']}\n"
+                                    f"force {self.cfg['force']}\n"
                                     f"fps {self.cfg.get('fps',120)}")
 
     def row_vals(self,e):
@@ -2295,15 +2696,22 @@ class App:
     def redraw_asks(self):
         self.ask_txt.delete("1.0","end")
         self.ask_txt.insert("end",
-            "How the walk works:\n"
+            "How the press works:\n"
             "  WARDEN borrows a device's MAC and sends a probe request in its name.\n"
             "  Anything that answers is something in THAT device's range, not yours.\n"
-            "  Answered devices get promoted one hop deeper and are asked again later.\n"
-            "  Wired hosts are asked for open ports and page titles instead.\n"
-            "  BT peers are asked for name, address, class, SDP services and GATT names;\n"
-            "  the adapter itself is asked first and can be told to re-enumerate.\n"
-            f"  Method: {'SA-spoof + service probe + bt interrogation' if getattr(self,'have_inj',False) else 'service probe + bt interrogation (sudo for real hops)'}\n"
-            f"  Cooldown {self.cfg['ask_cooldown']}s · bt re-probe {self.cfg['bt_interval']}s · max depth {self.cfg['max_depth']}\n"
+            "  Answered devices get promoted one hop deeper and are worked again later.\n"
+            "  Depth 1 wired hosts are asked what they expose: 21 ports, forced ARP,\n"
+            "  realms, RTSP, SNMP and NetBIOS.\n"
+            "  Depth 2 and deeper are asked who they can see: their ARP and IPv6\n"
+            "  neighbour caches over SNMP, LLDP/CDP remotes, unicast SSDP,\n"
+            "  WS-Discovery, mDNS services and any client table in their admin pages.\n"
+            "  Everything they name is promoted a hop deeper under them. Silent\n"
+            "  devices keep their press count and come back harder and sooner.\n"
+            "  BT peers get l2ping, name demands, SDP, full GATT, RFCOMM and L2CAP\n"
+            "  opens, PAN address pulls and a pairing attempt.\n"
+            f"  Method: {'SA-spoof + service probe + peer walk + bt press' if getattr(self,'have_inj',False) else 'service probe + peer walk + bt press (sudo for real hops)'}\n"
+            f"  Force {self.cfg['force']}/3 · cooldown {self.cfg['ask_cooldown']}s · "
+            f"bt re-probe {self.cfg['bt_interval']}s · max depth {self.cfg['max_depth']}\n"
             f"{'-'*64}\n", "ts")
         for t,mac,state,txt in list(self.store.asks)[:200]:
             self.ask_txt.insert("end",time.strftime("%H:%M:%S ",time.localtime(t)),"ts")
@@ -2350,6 +2758,10 @@ class App:
         d="wired" if e.src=="eth" else f"{e.dist_txt} ±{unc_of(e.rssi)*100:.0f}%"
         svc=", ".join(str(x) for x in (e.ble.get("sdp") or [])[:4])
         if e.ble.get("net_iface"): svc=(svc+", " if svc else "")+"PAN "+e.ble["net_iface"]
+        if e.ble.get("rfcomm"): svc=(svc+", " if svc else "")+"rfcomm "+",".join(map(str,e.ble["rfcomm"]))
+        if e.ble.get("peers"): svc=(svc+", " if svc else "")+f"{e.ble['peers']} peer(s) named"
+        if e.ble.get("via"): svc=(svc+", " if svc else "")+"named by "+",".join(e.ble["via"][:3])
+        if e.ble.get("lldp"): svc=(svc+", " if svc else "")+"lldp "+str(e.ble["lldp"])[:40]
         for k,v2 in dict(mac=e.mac,ip=e.ip or "-",vendor=lab if v else "unknown",
                          model=e.model or "-",rssi=f"{e.rssi:.0f} dBm",distance=d,
                          hop=f"{e.depth} / {self.cfg['max_depth']}",asks=f"{e.asks} asked / {e.replied} replied",
@@ -2379,6 +2791,7 @@ class App:
 
     def apply_cfg(self):
         try:
+            self.cfg["force"]=clamp(int(self.c_force.get()),1,3)
             self.cfg["dwell"]=clamp(int(self.c_dwell.get()),40,2000)
             ch=[int(x) for x in self.c_chans.get().split(",") if x.strip().isdigit()]
             self.cfg["channels"]=ch or CH_ALL
@@ -2450,25 +2863,37 @@ def hotkeys(app,ev):
     elif k=="space": app.toggle()
     elif k=="r" and (ev.state & 0x4): app.stop_scan(); app.start()
 
+DEFAULTS={"max_depth":4,"dwell":120,"channels":CH_ALL,"fire_high":True,"fps":120,
+          "ignore_random":False,"iface":"","ble":"","eth_iface":"","eth_interval":90,
+          "ask_cooldown":15,"mode":"all","export_dir":str(STATE),"bt_interval":45,
+          "force":2}
+def load_cfg():
+    c=dict(DEFAULTS)
+    c["max_depth"]=max(3,int(c.get("max_depth",3)))
+    if CONF.exists():
+        try:
+            d=json.loads(CONF.read_text())
+            if not d.get("channels"): d["channels"]=CH_ALL
+            c.update(d)
+        except Exception: pass
+    return c
+def save_cfg(c):
+    try: CONF.write_text(json.dumps(c,indent=1))
+    except Exception: pass
+
 _APP=None
 def main():
     import argparse
     global _APP
-    ap=argparse.ArgumentParser()
-    ap.add_argument("--demo",action="store_true")
-    ap.add_argument("--iface",default="")
-    ap.add_argument("--fps",type=int,default=0)
-    ap.add_argument("--display",default="")
+    ap=argparse.ArgumentParser(); ap.add_argument("--demo",action="store_true")
+    ap.add_argument("--iface",default=""); ap.add_argument("--fps",type=int,default=0)
     a=ap.parse_args()
-    if a.display: os.environ["DISPLAY"]=a.display
+    if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        print("no display"); sys.exit(1)
     cfg=load_cfg()
     if a.iface: cfg["iface"]=a.iface
     if a.fps: cfg["fps"]=clamp(a.fps,30,240)
-    try:
-        root=tk.Tk()
-    except tk.TclError as ex:
-        print(f"cannot open display: {ex}",file=sys.stderr)
-        sys.exit(1)
+    root=tk.Tk()
     try: root.tk.call("tk","scaling",1.1)
     except Exception: pass
     _APP=App(root,cfg,demo=a.demo)
